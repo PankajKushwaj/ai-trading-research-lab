@@ -14,6 +14,8 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from src.ui.components.tv_chart_replay import (
+    compute_nice_price_step,
+    format_axis_timestamp,
     prepare_tv_replay_payload,
     render_tv_chart_replay,
     resolve_replay_index_for_timestamp,
@@ -212,3 +214,99 @@ def test_chart_replay_page_both_modes_in_streamlit():
     with patch.dict(os.environ, _ENV_PATCH, clear=False):
         mode_radios[0].set_value("Free Market Chart Replay").run()
     assert len(at.exception) == 0
+
+
+def test_dual_axis_nice_steps_timeframes_and_timezones():
+    # XAUUSD vs EURUSD vs USDJPY nice price steps
+    assert compute_nice_price_step(42.0, target_ticks=6) in (5.0, 10.0)
+    assert compute_nice_price_step(0.012, target_ticks=6) == pytest.approx(0.002)
+    assert compute_nice_price_step(1.2, target_ticks=6) == pytest.approx(0.2)
+
+    # 2024-03-15 10:00:00 UTC -> 15:30 IST
+    ts = int(pd.Timestamp("2024-03-15 10:00:00", tz="UTC").timestamp())
+    for tf in ("M1", "M5", "M15", "M30", "H1", "H4"):
+        assert format_axis_timestamp(ts, tf, "UTC", is_day_boundary=False) == "10:00"
+        assert format_axis_timestamp(ts, tf, "Asia/Kolkata", is_day_boundary=False) == "15:30"
+        assert format_axis_timestamp(ts, tf, "UTC", is_day_boundary=True) == "15 Mar"
+    assert format_axis_timestamp(ts, "D1", "UTC") == "15 Mar"
+    assert format_axis_timestamp(ts, "W1", "UTC") == "15 Mar 2024"
+    assert format_axis_timestamp(ts, "MN1", "UTC") == "Mar 2024"
+
+
+def test_dual_axis_controls_and_large_dataset_render():
+    df = _sample_candles(2500)
+    with patch("src.ui.components.tv_chart_replay.st.iframe") as mock_iframe:
+        enriched = render_tv_chart_replay(
+            df_candles=df,
+            symbol="EURUSD",
+            timeframe="m15",
+            price_decimals=5,
+        )
+    assert len(enriched) == 2500
+    html = mock_iframe.call_args.args[0]
+    for token in (
+        "tzSel",
+        "btnXAuto",
+        "btnResetX",
+        "btnYAuto",
+        "btnResetY",
+        "btnYZoomIn",
+        "btnYZoomOut",
+        "btnLockY",
+        "btnFlipY",
+        "btnResetBoth",
+        "btnFitAll",
+        "yMinInput",
+        "yMaxInput",
+        "nicePriceStep",
+        "formatAxisTs",
+        "drawPriceTag",
+    ):
+        assert token in html
+
+
+def test_left_drawing_tools_toolbar_has_exact_two_groups_and_tools():
+    df = _sample_candles(60)
+    with patch("src.ui.components.tv_chart_replay.st.iframe") as mock_iframe:
+        render_tv_chart_replay(
+            df_candles=df,
+            symbol="XAUUSD",
+            timeframe="h1",
+            price_decimals=2,
+        )
+    html = mock_iframe.call_args.args[0]
+
+    # Exact two groups + cursor + style + undo/redo/dup/del
+    for required in (
+        "leftDrawBar",
+        "btnCursorTool",
+        "grpTrendBtn",
+        "grpShapeBtn",
+        "Trend Line Tools",
+        "Shape Tools",
+        "trend_line",
+        "horizontal_line",
+        "vertical_line",
+        "ray",
+        "extended_line",
+        "horizontal_ray",
+        "rectangle",
+        "ellipse",
+        "triangle",
+        "polyline",
+        "brush",
+        "drawColorInput",
+        "drawWidthSel",
+        "drawStyleSel",
+        "btnDrawUndo",
+        "btnDrawRedo",
+        "btnDrawDup",
+        "btnDrawDel",
+        "screenToPt",
+        "ptToScreen",
+    ):
+        assert required in html
+
+    # Strictly no forbidden categories
+    for forbidden in ("Fibonacci", "fibonacci", "Annotation", "Measurement", "Channel"):
+        assert forbidden not in html

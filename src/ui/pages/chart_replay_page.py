@@ -1,13 +1,28 @@
 from __future__ import annotations
 
+import uuid
+
 import pandas as pd
 import streamlit as st
 
 from config.settings import TIMEFRAME_MINUTES
 from src.core.database_manager import DatabaseManager
 from src.core.instrument_specs import InstrumentRegistry
+from src.core.position_tool import (
+    PositionDrawing,
+    compute_position_metrics,
+    convert_drawing_to_backtest_result,
+)
 from src.data.data_manager import DataManager
 from src.ui.components.tv_chart_replay import render_tv_chart_replay
+
+
+def _get_spec_safe(symbol: str):
+    reg = InstrumentRegistry()
+    try:
+        return reg.get(symbol)
+    except KeyError:
+        return reg.get("XAUUSD")
 
 
 def _get_price_decimals(symbol: str) -> int:
@@ -15,6 +30,144 @@ def _get_price_decimals(symbol: str) -> int:
         return int(InstrumentRegistry().get(symbol).price_decimals)
     except KeyError:
         return 5
+
+
+def _render_position_manager(
+    db: DatabaseManager,
+    sym: str,
+    tf: str,
+    df_candles: pd.DataFrame,
+    key_prefix: str,
+) -> None:
+    """Render persistent Long/Short Position Tool settings, sizing & backtest conversion."""
+    spec = _get_spec_safe(sym)
+    with st.expander("Long & Short Position Manager (Sizing, Persistence & Backtest Conversion)", expanded=False):
+        qa1, qa2 = st.columns(2)
+        mid_idx = max(0, len(df_candles) - min(20, max(1, len(df_candles) // 3)))
+        end_idx = max(mid_idx, min(len(df_candles) - 1, mid_idx + 12))
+        anchor_ts = int(pd.to_datetime(df_candles["timestamp"].iloc[mid_idx], utc=True).timestamp())
+        end_ts = int(pd.to_datetime(df_candles["timestamp"].iloc[end_idx], utc=True).timestamp())
+        if end_ts <= anchor_ts:
+            end_ts = anchor_ts + TIMEFRAME_MINUTES.get(tf, 60) * 60 * 12
+        ref_price = float(df_candles["close"].iloc[mid_idx])
+        default_dist = max(spec.point_size * 50, float((df_candles["high"] - df_candles["low"]).tail(20).mean() or ref_price * 0.004))
+
+        if qa1.button("➕ New Long Position", key=f"{key_prefix}_new_long", width="stretch"):
+            d = PositionDrawing(
+                drawing_id=f"pos_{uuid.uuid4().hex[:8]}",
+                symbol=sym,
+                direction="long",
+                entry_ts=anchor_ts,
+                end_ts=end_ts,
+                entry_price=round(ref_price, spec.price_decimals),
+                stop_loss=round(ref_price - default_dist, spec.price_decimals),
+                take_profit=round(ref_price + default_dist * 2.5, spec.price_decimals),
+            )
+            db.save_position_drawing(d.to_dict())
+            st.rerun()
+
+        if qa2.button("➕ New Short Position", key=f"{key_prefix}_new_short", width="stretch"):
+            d = PositionDrawing(
+                drawing_id=f"pos_{uuid.uuid4().hex[:8]}",
+                symbol=sym,
+                direction="short",
+                entry_ts=anchor_ts,
+                end_ts=end_ts,
+                entry_price=round(ref_price, spec.price_decimals),
+                stop_loss=round(ref_price + default_dist, spec.price_decimals),
+                take_profit=round(ref_price - default_dist * 2.5, spec.price_decimals),
+            )
+            db.save_position_drawing(d.to_dict())
+            st.rerun()
+
+        saved = db.list_position_drawings(sym)
+        if not saved:
+            st.info("No saved position drawings for this instrument yet. Click **➕ New Long/Short Position** or draw directly on the chart above.")
+            return
+
+        sel_id = st.selectbox(
+            "Select Position Drawing",
+            [d["drawing_id"] for d in saved],
+            format_func=lambda did: next(
+                f"{x['drawing_id']} | {x['direction'].upper()} @ {x['entry_price']} (SL {x['stop_loss']} / TP {x['take_profit']})"
+                for x in saved
+                if x["drawing_id"] == did
+            ),
+            key=f"{key_prefix}_sel_draw",
+        )
+        raw_d = next(x for x in saved if x["drawing_id"] == sel_id)
+        drawing = PositionDrawing.from_dict(raw_d)
+
+        c1, c2, c3, c4 = st.columns(4)
+        direction = c1.selectbox("Direction", ["long", "short"], index=0 if drawing.direction == "long" else 1, key=f"{key_prefix}_dir_{sel_id}")
+        bal = c2.number_input("Account Balance", min_value=100.0, value=float(drawing.account_balance), step=500.0, key=f"{key_prefix}_bal_{sel_id}")
+        risk_pct = c3.number_input("Risk %", min_value=0.05, max_value=25.0, value=float(drawing.risk_pct), step=0.25, key=f"{key_prefix}_rpct_{sel_id}")
+        qty_override = c4.number_input(
+            "Quantity Override (Lots, 0=Auto)",
+            min_value=0.0,
+            value=float(drawing.quantity_override_lots or 0.0),
+            step=float(spec.lot_step),
+            key=f"{key_prefix}_qty_{sel_id}",
+        )
+
+        p1, p2, p3, p4 = st.columns(4)
+        step_px = float(spec.point_size * 10)
+        ent_px = p1.number_input("Entry Price", value=float(drawing.entry_price), format=f"%.{spec.price_decimals}f", step=step_px, key=f"{key_prefix}_ent_{sel_id}")
+        sl_px = p2.number_input("Stop Loss", value=float(drawing.stop_loss), format=f"%.{spec.price_decimals}f", step=step_px, key=f"{key_prefix}_sl_{sel_id}")
+        tp_px = p3.number_input("Take Profit", value=float(drawing.take_profit), format=f"%.{spec.price_decimals}f", step=step_px, key=f"{key_prefix}_tp_{sel_id}")
+        locked = p4.checkbox("Lock Drawing", value=bool(drawing.locked), key=f"{key_prefix}_lock_{sel_id}")
+
+        updated = PositionDrawing(
+            drawing_id=drawing.drawing_id,
+            symbol=sym,
+            direction=direction,
+            entry_ts=drawing.entry_ts,
+            end_ts=drawing.end_ts,
+            entry_price=ent_px,
+            stop_loss=sl_px,
+            take_profit=tp_px,
+            account_balance=bal,
+            risk_pct=risk_pct,
+            account_currency=drawing.account_currency,
+            quantity_override_lots=qty_override if qty_override > 0 else None,
+            locked=locked,
+            label=drawing.label,
+        )
+        metrics = compute_position_metrics(updated, spec, current_price=float(df_candles["close"].iloc[-1]))
+        if not metrics["is_valid"]:
+            st.error(metrics["validation_error"])
+        else:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Qty / Contract", f"{metrics['lots']:.2f} lots", f"{metrics['units']:,.0f} units (CS {int(spec.contract_size)})")
+            m2.metric("Risk / Stop", f"-${metrics['risk_amount']:,.2f}", f"{metrics['sl_points']} pts ({metrics['sl_pct']}%)")
+            m3.metric("Reward / Target", f"+${metrics['reward_amount']:,.2f}", f"{metrics['tp_points']} pts ({metrics['tp_pct']}%)")
+            m4.metric("Risk : Reward", f"1 : {metrics['rr_ratio']:.2f}", f"Open P&L ${metrics['open_pnl']:+,.2f}")
+
+        b1, b2, b3, b4 = st.columns(4)
+        if b1.button("💾 Save Drawing", key=f"{key_prefix}_save_{sel_id}", width="stretch"):
+            db.save_position_drawing(updated.to_dict())
+            st.success("Position drawing saved.")
+            st.rerun()
+        if b2.button("⧉ Duplicate", key=f"{key_prefix}_dup_{sel_id}", width="stretch"):
+            dup = PositionDrawing.from_dict(updated.to_dict())
+            dup.drawing_id = f"pos_{uuid.uuid4().hex[:8]}"
+            dup.locked = False
+            db.save_position_drawing(dup.to_dict())
+            st.rerun()
+        if b3.button("🗑 Delete", key=f"{key_prefix}_del_{sel_id}", width="stretch"):
+            db.delete_position_drawing(sel_id)
+            st.rerun()
+        if b4.button("⚡ Convert to Backtest Trade", type="primary", key=f"{key_prefix}_bt_{sel_id}", width="stretch"):
+            try:
+                bt_res = convert_drawing_to_backtest_result(updated, df_candles, spec, timeframe=tf)
+                db.save_backtest_result(bt_res)
+                tr = bt_res.trades[0]
+                st.success(
+                    f"Executed as Backtest `{bt_res.backtest_id}`: {tr.direction.upper()} "
+                    f"{tr.position_size_lots:.2f} lots | Exit `{tr.exit_reason}` | Net P&L `${tr.net_pnl_usd:+,.2f}` ({tr.r_multiple:+.2f}R)"
+                )
+            except Exception as exc:
+                st.error(f"Conversion failed: {exc}")
 
 
 def _load_window_with_warmup(
@@ -136,6 +289,7 @@ def _render_saved_trade_replay(db: DatabaseManager, data_mgr: DataManager) -> No
     show_pd = c_opt4.checkbox("PDH / PDL", value=True, key="tv_bt_pd")
     start_pre_entry = c_opt5.checkbox("Start Replay Before Entry", value=True, key="tv_bt_pre")
 
+    spec = _get_spec_safe(sym)
     displayed_df = render_tv_chart_replay(
         df_candles=df_slice,
         symbol=sym,
@@ -149,8 +303,11 @@ def _render_saved_trade_replay(db: DatabaseManager, data_mgr: DataManager) -> No
         warmup_bars=warmup_bars,
         start_pre_entry=start_pre_entry,
         replay_context_key=f"bt_{chosen_bt}_{idx}",
+        drawings=db.list_position_drawings(sym),
+        instrument_spec=spec.to_dict(),
         height=640,
     )
+    _render_position_manager(db, sym, view_tf, displayed_df, key_prefix="bt_pos")
 
     st.subheader("Trade Explanation & Execution Verification")
     e1, e2, e3, e4 = st.columns(4)
@@ -171,7 +328,7 @@ def _render_saved_trade_replay(db: DatabaseManager, data_mgr: DataManager) -> No
         st.dataframe(displayed_df[show_cols], width="stretch", hide_index=True)
 
 
-def _render_free_market_replay(data_mgr: DataManager) -> None:
+def _render_free_market_replay(db: DatabaseManager, data_mgr: DataManager) -> None:
     datasets = data_mgr.list_datasets()
     if not datasets:
         st.warning("No cleaned historical datasets found in Data Management.")
@@ -200,7 +357,7 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
     start_date = fc3.date_input("Start Date (UTC)", value=default_start, min_value=min_dt, max_value=max_dt, key="free_replay_start")
     end_date = fc4.date_input("End Date (UTC)", value=default_end, min_value=min_dt, max_value=max_dt, key="free_replay_end")
 
-    max_bars = 5000
+    max_bars = 30000
     df_slice, warmup_bars, raw_count = _load_window_with_warmup(
         data_mgr=data_mgr,
         sym=sym,
@@ -222,6 +379,7 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
     show_sess = o3.checkbox("Session Backgrounds", value=True, key="tv_free_sess")
     show_pd = o4.checkbox("PDH / PDL", value=True, key="tv_free_pd")
 
+    spec = _get_spec_safe(sym)
     displayed_df = render_tv_chart_replay(
         df_candles=df_slice,
         symbol=sym,
@@ -235,8 +393,11 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
         warmup_bars=warmup_bars,
         start_pre_entry=False,
         replay_context_key=f"free_{sym}",
+        drawings=db.list_position_drawings(sym),
+        instrument_spec=spec.to_dict(),
         height=640,
     )
+    _render_position_manager(db, sym, tf, displayed_df, key_prefix="free_pos")
 
     with st.expander(f"Exact Historical Candles Loaded ({len(displayed_df)} bars)"):
         cols = ["timestamp", "open", "high", "low", "close", "volume", "sma_20", "sma_80", "primary_session", "pdh", "pdl"]
@@ -261,5 +422,5 @@ def render_chart_replay(db: DatabaseManager, data_mgr: DataManager) -> None:
     if mode == "Saved Backtest Trade Replay":
         _render_saved_trade_replay(db, data_mgr)
     else:
-        _render_free_market_replay(data_mgr)
+        _render_free_market_replay(db, data_mgr)
 

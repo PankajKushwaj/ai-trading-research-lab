@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+from datetime import datetime, timedelta, timezone
 import json
+import math
 from typing import Any, Sequence
 
 import numpy as np
@@ -122,6 +124,48 @@ def resolve_replay_index_for_timestamp(candle_timestamps: Sequence[int], replay_
     return max(0, min(len(candle_timestamps) - 1, pos))
 
 
+def compute_nice_price_step(price_range: float, target_ticks: int = 6) -> float:
+    """Compute a TradingView-style 1-2-2.5-5*10^n price interval for any instrument."""
+    if price_range <= 0 or target_ticks <= 0:
+        return 1.0
+    rough = price_range / target_ticks
+    exp = math.floor(math.log10(rough))
+    mag = 10.0 ** exp
+    frac = rough / mag
+    if frac <= 1.0:
+        nice = 1.0
+    elif frac <= 2.0:
+        nice = 2.0
+    elif frac <= 2.5:
+        nice = 2.5
+    elif frac <= 5.0:
+        nice = 5.0
+    else:
+        nice = 10.0
+    return nice * mag
+
+
+def format_axis_timestamp(
+    ts_unix: int,
+    timeframe: str,
+    tz_name: str = "UTC",
+    is_day_boundary: bool = False,
+) -> str:
+    """Format a candle timestamp for M1..MN1 in UTC or Asia/Kolkata (IST)."""
+    offset = timedelta(hours=5, minutes=30) if tz_name in ("Asia/Kolkata", "IST") else timedelta(0)
+    dt = datetime.fromtimestamp(int(ts_unix), tz=timezone.utc) + offset
+    tf = timeframe.upper()
+    if tf == "MN1":
+        return dt.strftime("%b %Y")
+    if tf == "W1":
+        return dt.strftime("%d %b %Y")
+    if tf == "D1":
+        return dt.strftime("%d %b")
+    if is_day_boundary:
+        return dt.strftime("%d %b")
+    return dt.strftime("%H:%M")
+
+
 def prepare_tv_replay_payload(
     df_candles: pd.DataFrame,
     trade: dict[str, Any] | None = None,
@@ -151,6 +195,8 @@ def render_tv_chart_replay(
     warmup_bars: int = 0,
     start_pre_entry: bool = True,
     replay_context_key: str | None = None,
+    drawings: list[dict[str, Any]] | None = None,
+    instrument_spec: dict[str, Any] | None = None,
     height: int = 630,
 ) -> pd.DataFrame:
     """Render an interactive TradingView-style Chart Replay widget inside Streamlit."""
@@ -160,9 +206,28 @@ def render_tv_chart_replay(
         price_decimals=price_decimals,
         warmup_bars=warmup_bars,
     )
-    payload["symbol"] = symbol
+    if instrument_spec is None:
+        try:
+            from src.core.instrument_specs import InstrumentRegistry
+
+            instrument_spec = InstrumentRegistry().get(symbol).to_dict()
+        except Exception:
+            instrument_spec = {
+                "symbol": symbol.upper(),
+                "contract_size": 100.0,
+                "point_size": 10 ** (-price_decimals),
+                "pip_size": 10 ** (-max(1, price_decimals - 1)),
+                "price_decimals": int(price_decimals),
+                "min_lot": 0.01,
+                "max_lot": 100.0,
+                "lot_step": 0.01,
+            }
+
+    payload["symbol"] = symbol.upper()
     payload["timeframe"] = timeframe.upper()
     payload["context_key"] = replay_context_key or f"{symbol.upper()}_{'trade' if trade else 'free'}"
+    payload["drawings"] = list(drawings or [])
+    payload["spec"] = instrument_spec
     payload["opts"] = {
         "smc": bool(show_smc),
         "sessions": bool(show_sessions),
@@ -238,8 +303,41 @@ def render_tv_chart_replay(
   .tv-scrubber input[type="range"] {{
     flex: 1; accent-color: #D8125B; cursor: pointer;
   }}
+  .tv-main-row {{
+    display: flex; flex: 1; min-height: 0; width: 100%; position: relative;
+  }}
+  .tv-left-bar {{
+    width: 44px; background: #23252E; border-right: 1px solid #454753;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 6px 4px; gap: 5px; position: relative; z-index: 20;
+  }}
+  .tv-tool-btn {{
+    width: 34px; height: 30px; border-radius: 5px; border: 1px solid #454753;
+    background: #2C2E39; color: #FFFFFF; font-size: 14px; font-weight: 600;
+    cursor: pointer; display: flex; align-items: center; justify-content: center;
+  }}
+  .tv-tool-btn:hover {{ background: #454753; }}
+  .tv-tool-btn.active {{ background: #D8125B; border-color: #FFFFFF; }}
+  .tv-flyout {{
+    position: absolute; left: 46px; top: 36px; z-index: 30;
+    background: #2C2E39; border: 1px solid #565866; border-radius: 7px;
+    padding: 6px; display: none; flex-direction: column; gap: 4px;
+    min-width: 175px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+  }}
+  .tv-flyout.open {{ display: flex; }}
+  .tv-flyout-title {{
+    font-size: 10px; font-weight: 700; text-transform: uppercase; color: #B8BAC6;
+    padding: 2px 6px; border-bottom: 1px solid #454753; margin-bottom: 2px;
+  }}
+  .tv-flyout-item {{
+    display: flex; align-items: center; gap: 8px; padding: 5px 8px;
+    border-radius: 5px; border: 1px solid transparent; background: transparent;
+    color: #FFFFFF; font-size: 12px; cursor: pointer; text-align: left;
+  }}
+  .tv-flyout-item:hover {{ background: #454753; }}
+  .tv-flyout-item.active {{ background: #D8125B; border-color: #FFFFFF; }}
   .tv-canvas-wrap {{
-    position: relative; flex: 1; width: 100%; overflow: hidden;
+    position: relative; flex: 1; min-width: 0; overflow: hidden;
   }}
   canvas {{ display: block; width: 100%; height: 100%; cursor: crosshair; }}
   canvas.cut-mode {{ cursor: col-resize; }}
@@ -262,6 +360,12 @@ def render_tv_chart_replay(
       <span class="tv-ohlc" id="ohlcHud">Hover chart for OHLCV</span>
     </div>
     <div class="tv-controls">
+      <button class="tv-btn" id="btnLongTool" title="Place Long Position on chart">📈 Long</button>
+      <button class="tv-btn" id="btnShortTool" title="Place Short Position on chart">📉 Short</button>
+      <button class="tv-btn" id="btnLockPos" title="Lock / Unlock selected position">🔓 Lock</button>
+      <button class="tv-btn" id="btnDupPos" title="Duplicate selected position">⧉ Dup</button>
+      <button class="tv-btn" id="btnResetPos" title="Reset selected position SL/TP">↺ Reset</button>
+      <button class="tv-btn" id="btnDelPos" title="Delete selected position">🗑 Del</button>
       <button class="tv-btn" id="btnCut" title="Click any candle to jump replay there">✂ Cut Bar</button>
       <button class="tv-btn" id="btnStart" title="Rewind before entry">⏮ Pre-Entry</button>
       <button class="tv-btn" id="btnPrev" title="Step back 1 bar (Left Arrow)">◀</button>
@@ -283,9 +387,72 @@ def render_tv_chart_replay(
     <input type="range" id="cursorRange" min="1" max="1" value="1" />
     <span id="barTime">--</span>
   </div>
-  <div class="tv-canvas-wrap" id="wrap">
-    <canvas id="tvCanvas"></canvas>
-    <div class="tv-status-pill" id="tradeHud" style="display:none;"></div>
+  <div class="tv-scrubber" style="background:#20222B; gap:6px; flex-wrap:wrap;">
+    <select class="tv-select" id="tzSel" title="Display Timezone">
+      <option value="UTC" selected>UTC</option>
+      <option value="Asia/Kolkata">IST (UTC+5:30)</option>
+    </select>
+    <button class="tv-btn active" id="btnXAuto" title="Toggle X-Axis Auto Scale">X Auto: ON</button>
+    <button class="tv-btn" id="btnResetX" title="Reset X-Axis">↺ X</button>
+    <button class="tv-btn active" id="btnYAuto" title="Toggle Y-Axis Auto Scale">Y Auto: ON</button>
+    <button class="tv-btn" id="btnResetY" title="Reset Y-Axis">↺ Y</button>
+    <button class="tv-btn" id="btnYZoomIn" title="Increase Vertical Zoom">Y+</button>
+    <button class="tv-btn" id="btnYZoomOut" title="Decrease Vertical Zoom">Y-</button>
+    <button class="tv-btn" id="btnLockY" title="Lock / Unlock Price Scale">🔓 Y</button>
+    <button class="tv-btn" id="btnFlipY" title="Switch Price Scale Left / Right">⇄ R/L</button>
+    <button class="tv-btn" id="btnResetBoth" title="Reset Both Axes">Reset Both</button>
+    <button class="tv-btn" id="btnFitAll" title="Fit All Revealed Candles">Fit All</button>
+    <input id="yMinInput" type="number" step="any" placeholder="Y Min" style="width:74px;background:#1E2028;color:#fff;border:1px solid #454753;border-radius:4px;padding:2px 5px;font-size:11px;" />
+    <input id="yMaxInput" type="number" step="any" placeholder="Y Max" style="width:74px;background:#1E2028;color:#fff;border:1px solid #454753;border-radius:4px;padding:2px 5px;font-size:11px;" />
+    <button class="tv-btn" id="btnApplyYRange" title="Apply Manual Price Range">Set Y</button>
+  </div>
+  <div class="tv-main-row">
+    <div class="tv-left-bar" id="leftDrawBar">
+      <button class="tv-tool-btn active" id="btnCursorTool" title="Cursor / Select Mode (Exit Drawing)">⌖</button>
+      <button class="tv-tool-btn" id="grpTrendBtn" title="Trend Line Tools">╱</button>
+      <button class="tv-tool-btn" id="grpShapeBtn" title="Shape Tools">▭</button>
+      <div style="width:26px;height:1px;background:#454753;margin:2px 0;"></div>
+      <input type="color" id="drawColorInput" value="#38BDF8" title="Drawing Color" style="width:28px;height:24px;border:1px solid #454753;border-radius:4px;background:#1E2028;cursor:pointer;padding:0;" />
+      <select id="drawWidthSel" title="Line Thickness" style="width:36px;background:#2C2E39;color:#fff;border:1px solid #454753;border-radius:4px;font-size:10px;padding:2px 0;">
+        <option value="1">1px</option>
+        <option value="2" selected>2px</option>
+        <option value="3">3px</option>
+        <option value="4">4px</option>
+      </select>
+      <select id="drawStyleSel" title="Line Style" style="width:36px;background:#2C2E39;color:#fff;border:1px solid #454753;border-radius:4px;font-size:10px;padding:2px 0;">
+        <option value="solid" selected>—</option>
+        <option value="dashed">- -</option>
+        <option value="dotted">···</option>
+      </select>
+      <div style="width:26px;height:1px;background:#454753;margin:2px 0;"></div>
+      <button class="tv-tool-btn" id="btnDrawUndo" title="Undo Drawing Action">↶</button>
+      <button class="tv-tool-btn" id="btnDrawRedo" title="Redo Drawing Action">↷</button>
+      <button class="tv-tool-btn" id="btnDrawDup" title="Duplicate Selected Drawing">⧉</button>
+      <button class="tv-tool-btn" id="btnDrawDel" title="Delete Selected Drawing">🗑</button>
+
+      <div class="tv-flyout" id="flyTrend">
+        <div class="tv-flyout-title">Trend Line Tools</div>
+        <button class="tv-flyout-item" data-tool="trend_line" title="Trend Line"><span>╱</span><span>Trend Line</span></button>
+        <button class="tv-flyout-item" data-tool="horizontal_line" title="Horizontal Line"><span>―</span><span>Horizontal Line</span></button>
+        <button class="tv-flyout-item" data-tool="vertical_line" title="Vertical Line"><span>│</span><span>Vertical Line</span></button>
+        <button class="tv-flyout-item" data-tool="ray" title="Ray"><span>↗</span><span>Ray</span></button>
+        <button class="tv-flyout-item" data-tool="extended_line" title="Extended Line"><span>⟷</span><span>Extended Line</span></button>
+        <button class="tv-flyout-item" data-tool="horizontal_ray" title="Horizontal Ray"><span>↦</span><span>Horizontal Ray</span></button>
+      </div>
+
+      <div class="tv-flyout" id="flyShape" style="top:72px;">
+        <div class="tv-flyout-title">Shape Tools</div>
+        <button class="tv-flyout-item" data-tool="rectangle" title="Rectangle"><span>▭</span><span>Rectangle</span></button>
+        <button class="tv-flyout-item" data-tool="ellipse" title="Ellipse / Circle"><span>◯</span><span>Ellipse / Circle</span></button>
+        <button class="tv-flyout-item" data-tool="triangle" title="Triangle"><span>△</span><span>Triangle</span></button>
+        <button class="tv-flyout-item" data-tool="polyline" title="Polyline (Click points, Double-click to finish)"><span>⟋</span><span>Polyline</span></button>
+        <button class="tv-flyout-item" data-tool="brush" title="Brush / Freehand Drawing"><span>✎</span><span>Brush / Freehand</span></button>
+      </div>
+    </div>
+    <div class="tv-canvas-wrap" id="wrap">
+      <canvas id="tvCanvas"></canvas>
+      <div class="tv-status-pill" id="tradeHud" style="display:none;"></div>
+    </div>
   </div>
   <div class="tv-hint">
     <span>Controls: Drag = Pan · Mouse Wheel = Zoom · Space = Play/Pause · ← / → = Step · ✂ Cut Bar = Click candle to jump</span>
@@ -299,6 +466,7 @@ const CANDLES = PAYLOAD.candles;
 const TRADE = PAYLOAD.trade;
 const DEC = PAYLOAD.decimals;
 const OPTS = PAYLOAD.opts;
+const SPEC = PAYLOAD.spec || {{ contract_size: 100, point_size: 0.01, pip_size: 0.1, min_lot: 0.01, max_lot: 100, lot_step: 0.01 }};
 const N = CANDLES.length;
 
 document.getElementById("symBadge").textContent = PAYLOAD.symbol + " · " + PAYLOAD.timeframe;
@@ -364,9 +532,44 @@ function findIndexAtOrBeforeTs(ts) {{
   return ans;
 }}
 
-function formatUtcTs(ts) {{
-  const d = new Date(ts * 1000);
+function formatUtcTs(ts, tz = "UTC") {{
+  const shift = tz === "Asia/Kolkata" ? 19800 : 0;
+  const d = new Date((ts + shift) * 1000);
   return d.toISOString().slice(0, 16).replace("T", " ");
+}}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+function formatAxisTs(ts, tf, tz, isDayBoundary) {{
+  const shift = tz === "Asia/Kolkata" ? 19800 : 0;
+  const d = new Date((ts + shift) * 1000);
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const mmm = MONTHS[d.getUTCMonth()];
+  const yyyy = d.getUTCFullYear();
+  const hhmm = String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+  if (tf === "MN1") return `${{mmm}} ${{yyyy}}`;
+  if (tf === "W1") return `${{dd}} ${{mmm}} ${{yyyy}}`;
+  if (tf === "D1") return `${{dd}} ${{mmm}}`;
+  if (isDayBoundary) return `${{dd}} ${{mmm}}`;
+  return hhmm;
+}}
+
+function dayKey(ts, tz) {{
+  const shift = tz === "Asia/Kolkata" ? 19800 : 0;
+  return new Date((ts + shift) * 1000).toISOString().slice(0, 10);
+}}
+
+function nicePriceStep(range, targetTicks = 6) {{
+  if (!(range > 0) || targetTicks <= 0) return 1;
+  const rough = range / targetTicks;
+  const exp = Math.floor(Math.log10(rough));
+  const mag = Math.pow(10, exp);
+  const frac = rough / mag;
+  let nice = 10;
+  if (frac <= 1) nice = 1;
+  else if (frac <= 2) nice = 2;
+  else if (frac <= 2.5) nice = 2.5;
+  else if (frac <= 5) nice = 5;
+  return nice * mag;
 }}
 
 function defaultPreEntryCursor() {{
@@ -394,14 +597,51 @@ if (savedState && typeof savedState.ts === "number") {{
 let playTimer = null;
 let cutMode = false;
 
-// Viewport state (bar index coordinates, continuous)
+// Dual-Axis Smart Auto Scale state (independent X & Y)
+let tzName = "UTC";
+let xAutoScale = true;
+let yAutoScale = true;
+let yLocked = false;
+let ySide = "right"; // "right" | "left"
+let manualMinP = null;
+let manualMaxP = null;
+
 let barWidth = 10;
 let viewRight = Math.max(cursor + 8, 30);
 let hoverX = null;
 let hoverY = null;
 let dragging = false;
+let yAxisDrag = false;
 let dragStartX = 0;
+let dragStartY = 0;
 let dragStartRight = 0;
+let dragStartMinP = 0;
+let dragStartMaxP = 1;
+
+const tzSel = document.getElementById("tzSel");
+const btnXAuto = document.getElementById("btnXAuto");
+const btnResetX = document.getElementById("btnResetX");
+const btnYAuto = document.getElementById("btnYAuto");
+const btnResetY = document.getElementById("btnResetY");
+const btnYZoomIn = document.getElementById("btnYZoomIn");
+const btnYZoomOut = document.getElementById("btnYZoomOut");
+const btnLockY = document.getElementById("btnLockY");
+const btnFlipY = document.getElementById("btnFlipY");
+const btnResetBoth = document.getElementById("btnResetBoth");
+const btnFitAll = document.getElementById("btnFitAll");
+const yMinInput = document.getElementById("yMinInput");
+const yMaxInput = document.getElementById("yMaxInput");
+const btnApplyYRange = document.getElementById("btnApplyYRange");
+
+function syncAxisButtons() {{
+  btnXAuto.textContent = xAutoScale ? "X Auto: ON" : "X Auto: OFF";
+  btnXAuto.classList.toggle("active", xAutoScale);
+  btnYAuto.textContent = yAutoScale ? "Y Auto: ON" : "Y Auto: OFF";
+  btnYAuto.classList.toggle("active", yAutoScale);
+  btnLockY.textContent = yLocked ? "🔒 Y" : "🔓 Y";
+  btnLockY.classList.toggle("active", yLocked);
+  btnFlipY.textContent = ySide === "right" ? "⇄ Right" : "⇄ Left";
+}}
 
 function fitView() {{
   const rect = wrap.getBoundingClientRect();
@@ -409,6 +649,20 @@ function fitView() {{
   const visibleBars = Math.min(Math.max(cursor + 10, 28), 110);
   barWidth = Math.max(4, Math.min(28, plotW / visibleBars));
   viewRight = cursor + 6;
+  draw();
+}}
+
+function fitAllData() {{
+  const rect = wrap.getBoundingClientRect();
+  const plotW = Math.max(200, rect.width - 78);
+  const count = Math.max(10, cursor);
+  barWidth = Math.max(2, Math.min(28, plotW / (count + 4)));
+  viewRight = cursor + 2;
+  xAutoScale = false;
+  yAutoScale = true;
+  manualMinP = null;
+  manualMaxP = null;
+  syncAxisButtons();
   draw();
 }}
 
@@ -421,8 +675,9 @@ function setCursor(newCur, autoPan = true, updateAnchorTs = true) {{
     writeGlobalState({{ ts: replayTs, playing, speedMs: speedSel.value }});
   }}
   counterEl.textContent = "Bar " + cursor + " / " + N;
-  timeEl.textContent = c.t + " UTC" + (c.sess ? " (" + c.sess + ")" : "") + " · Anchor: " + formatUtcTs(replayTs) + " UTC";
-  if (autoPan) {{
+  const tzTag = tzName === "Asia/Kolkata" ? "IST" : "UTC";
+  timeEl.textContent = formatUtcTs(c.ts, tzName) + " " + tzTag + (c.sess ? " (" + c.sess + ")" : "") + " · Anchor: " + formatUtcTs(replayTs, tzName) + " " + tzTag;
+  if (autoPan && xAutoScale) {{
     const rect = wrap.getBoundingClientRect();
     const plotW = Math.max(200, rect.width - 78);
     const maxVisible = plotW / barWidth;
@@ -435,6 +690,97 @@ function setCursor(newCur, autoPan = true, updateAnchorTs = true) {{
   updateTradeHud();
   draw();
 }}
+
+tzSel.onchange = () => {{
+  tzName = tzSel.value;
+  setCursor(cursor, false, false);
+}};
+btnXAuto.onclick = () => {{
+  xAutoScale = !xAutoScale;
+  if (xAutoScale) fitView();
+  syncAxisButtons();
+}};
+btnResetX.onclick = () => {{
+  xAutoScale = true;
+  fitView();
+  syncAxisButtons();
+}};
+btnYAuto.onclick = () => {{
+  yAutoScale = !yAutoScale;
+  if (!yAutoScale && (manualMinP === null || manualMaxP === null)) {{
+    manualMinP = lastScale.minP;
+    manualMaxP = lastScale.maxP;
+  }}
+  syncAxisButtons();
+  draw();
+}};
+btnResetY.onclick = () => {{
+  yAutoScale = true;
+  manualMinP = null;
+  manualMaxP = null;
+  syncAxisButtons();
+  draw();
+}};
+btnYZoomIn.onclick = () => {{
+  if (yLocked) return;
+  const curMin = yAutoScale ? lastScale.minP : manualMinP;
+  const curMax = yAutoScale ? lastScale.maxP : manualMaxP;
+  const mid = (curMin + curMax) * 0.5;
+  const half = Math.max((curMax - curMin) * 0.38, 1e-6);
+  yAutoScale = false;
+  manualMinP = mid - half;
+  manualMaxP = mid + half;
+  syncAxisButtons();
+  draw();
+}};
+btnYZoomOut.onclick = () => {{
+  if (yLocked) return;
+  const curMin = yAutoScale ? lastScale.minP : manualMinP;
+  const curMax = yAutoScale ? lastScale.maxP : manualMaxP;
+  const mid = (curMin + curMax) * 0.5;
+  const half = Math.max((curMax - curMin) * 0.65, 1e-6);
+  yAutoScale = false;
+  manualMinP = mid - half;
+  manualMaxP = mid + half;
+  syncAxisButtons();
+  draw();
+}};
+btnLockY.onclick = () => {{
+  yLocked = !yLocked;
+  if (yLocked && yAutoScale) {{
+    yAutoScale = false;
+    manualMinP = lastScale.minP;
+    manualMaxP = lastScale.maxP;
+  }}
+  syncAxisButtons();
+}};
+btnFlipY.onclick = () => {{
+  ySide = ySide === "right" ? "left" : "right";
+  syncAxisButtons();
+  draw();
+}};
+btnResetBoth.onclick = () => {{
+  xAutoScale = true;
+  yAutoScale = true;
+  yLocked = false;
+  manualMinP = null;
+  manualMaxP = null;
+  fitView();
+  syncAxisButtons();
+}};
+btnFitAll.onclick = () => fitAllData();
+btnApplyYRange.onclick = () => {{
+  const vMin = parseFloat(yMinInput.value);
+  const vMax = parseFloat(yMaxInput.value);
+  if (isFinite(vMin) && isFinite(vMax) && vMax > vMin) {{
+    yAutoScale = false;
+    manualMinP = vMin;
+    manualMaxP = vMax;
+    syncAxisButtons();
+    draw();
+  }}
+}};
+syncAxisButtons();
 
 function updateTradeHud() {{
   if (!TRADE) {{
@@ -499,11 +845,150 @@ document.getElementById("btnStart").onclick = () => {{
   fitView();
 }};
 document.getElementById("btnFit").onclick = () => fitView();
+const POS_STORE_KEY = "trl_pos_drawings_" + PAYLOAD.symbol;
+const btnLongTool = document.getElementById("btnLongTool");
+const btnShortTool = document.getElementById("btnShortTool");
+const btnLockPos = document.getElementById("btnLockPos");
+const btnDupPos = document.getElementById("btnDupPos");
+const btnResetPos = document.getElementById("btnResetPos");
+const btnDelPos = document.getElementById("btnDelPos");
+
+let placeMode = null; // "long" | "short" | null
+let posDrawings = [];
+let selectedPosId = null;
+let posDrag = null; // {{ id, mode: "tp"|"sl"|"entry"|"right"|"move", startY, startX, orig }}
+let lastScale = {{ minP: 0, maxP: 1, plotH: 400, plotW: 600 }};
+
+function loadPosDrawings() {{
+  let local = [];
+  try {{
+    if (window.parent && window.parent !== window && window.parent.__trlPosDrawings && window.parent.__trlPosDrawings[POS_STORE_KEY]) {{
+      local = window.parent.__trlPosDrawings[POS_STORE_KEY];
+    }} else {{
+      const raw = window.localStorage.getItem(POS_STORE_KEY);
+      if (raw) local = JSON.parse(raw);
+    }}
+  }} catch (e) {{}}
+  const map = new Map();
+  for (const d of (PAYLOAD.drawings || [])) map.set(d.drawing_id, d);
+  for (const d of (Array.isArray(local) ? local : [])) {{
+    if (!map.has(d.drawing_id)) map.set(d.drawing_id, d);
+    else map.set(d.drawing_id, d);
+  }}
+  posDrawings = Array.from(map.values());
+  if (posDrawings.length > 0 && !selectedPosId) selectedPosId = posDrawings[0].drawing_id;
+}}
+
+function savePosDrawings() {{
+  try {{
+    if (window.parent && window.parent !== window) {{
+      window.parent.__trlPosDrawings = window.parent.__trlPosDrawings || {{}};
+      window.parent.__trlPosDrawings[POS_STORE_KEY] = posDrawings;
+    }}
+  }} catch (e) {{}}
+  try {{
+    window.localStorage.setItem(POS_STORE_KEY, JSON.stringify(posDrawings));
+  }} catch (e) {{}}
+}}
+
+function computeJsPosMetrics(d) {{
+  const isLong = d.direction === "long";
+  const riskPrice = isLong ? (d.entry_price - d.stop_loss) : (d.stop_loss - d.entry_price);
+  const rewardPrice = isLong ? (d.take_profit - d.entry_price) : (d.entry_price - d.take_profit);
+  const pt = SPEC.point_size || Math.pow(10, -DEC);
+  const cs = SPEC.contract_size || 100;
+  const bal = Number(d.account_balance || 10000);
+  const rPct = Number(d.risk_pct || 1.0);
+  const riskTarget = bal * (rPct / 100.0);
+  let lots = Number(d.quantity_override_lots || 0);
+  if (!(lots > 0) && riskPrice > 0) {{
+    const rawLots = riskTarget / (riskPrice * cs);
+    const step = SPEC.lot_step || 0.01;
+    lots = Math.max(SPEC.min_lot || 0.01, Math.min(SPEC.max_lot || 100, Math.floor(rawLots / step) * step));
+  }}
+  const units = lots * cs;
+  const riskAmt = Math.max(0, riskPrice) * cs * lots;
+  const rewardAmt = Math.max(0, rewardPrice) * cs * lots;
+  const rr = riskPrice > 0 ? (rewardPrice / riskPrice) : 0;
+  const curClose = CANDLES[Math.max(0, cursor - 1)].c;
+  const openPnl = (isLong ? (curClose - d.entry_price) : (d.entry_price - curClose)) * cs * lots;
+  return {{
+    slPts: Math.round((Math.max(0, riskPrice) / pt) * 10) / 10,
+    tpPts: Math.round((Math.max(0, rewardPrice) / pt) * 10) / 10,
+    slPct: d.entry_price > 0 ? ((Math.max(0, riskPrice) / d.entry_price) * 100) : 0,
+    tpPct: d.entry_price > 0 ? ((Math.max(0, rewardPrice) / d.entry_price) * 100) : 0,
+    rr, lots, units, riskAmt, rewardAmt, openPnl,
+  }};
+}}
+
+function syncToolButtons() {{
+  btnLongTool.classList.toggle("active", placeMode === "long");
+  btnShortTool.classList.toggle("active", placeMode === "short");
+  const sel = posDrawings.find((p) => p.drawing_id === selectedPosId);
+  btnLockPos.textContent = sel && sel.locked ? "🔒 Locked" : "🔓 Lock";
+}}
+
+loadPosDrawings();
+syncToolButtons();
+
+btnLongTool.onclick = () => {{
+  placeMode = placeMode === "long" ? null : "long";
+  cutMode = false; btnCut.classList.remove("active"); canvas.classList.remove("cut-mode");
+  cutHint.textContent = placeMode ? "LONG TOOL: Click chart to place Long Position" : "";
+  syncToolButtons();
+}};
+btnShortTool.onclick = () => {{
+  placeMode = placeMode === "short" ? null : "short";
+  cutMode = false; btnCut.classList.remove("active"); canvas.classList.remove("cut-mode");
+  cutHint.textContent = placeMode ? "SHORT TOOL: Click chart to place Short Position" : "";
+  syncToolButtons();
+}};
+btnLockPos.onclick = () => {{
+  const sel = posDrawings.find((p) => p.drawing_id === selectedPosId);
+  if (!sel) return;
+  sel.locked = !sel.locked;
+  savePosDrawings(); syncToolButtons(); draw();
+}};
+btnDupPos.onclick = () => {{
+  const sel = posDrawings.find((p) => p.drawing_id === selectedPosId);
+  if (!sel) return;
+  const copy = JSON.parse(JSON.stringify(sel));
+  copy.drawing_id = "pos_" + Math.random().toString(16).slice(2, 10);
+  copy.locked = false;
+  const span = Math.max(3600, sel.end_ts - sel.entry_ts);
+  copy.entry_ts = sel.entry_ts + Math.round(span * 0.25);
+  copy.end_ts = copy.entry_ts + span;
+  posDrawings.push(copy);
+  selectedPosId = copy.drawing_id;
+  savePosDrawings(); syncToolButtons(); draw();
+}};
+btnResetPos.onclick = () => {{
+  const sel = posDrawings.find((p) => p.drawing_id === selectedPosId);
+  if (!sel || sel.locked) return;
+  const step = Math.max(SPEC.point_size * 50, sel.entry_price * 0.004);
+  if (sel.direction === "long") {{
+    sel.stop_loss = sel.entry_price - step;
+    sel.take_profit = sel.entry_price + step * 2.5;
+  }} else {{
+    sel.stop_loss = sel.entry_price + step;
+    sel.take_profit = sel.entry_price - step * 2.5;
+  }}
+  savePosDrawings(); draw();
+}};
+btnDelPos.onclick = () => {{
+  if (!selectedPosId) return;
+  posDrawings = posDrawings.filter((p) => p.drawing_id !== selectedPosId);
+  selectedPosId = posDrawings.length > 0 ? posDrawings[0].drawing_id : null;
+  savePosDrawings(); syncToolButtons(); draw();
+}};
+
 btnCut.onclick = () => {{
   cutMode = !cutMode;
+  placeMode = null;
   btnCut.classList.toggle("active", cutMode);
   canvas.classList.toggle("cut-mode", cutMode);
   cutHint.textContent = cutMode ? "CUT MODE ACTIVE: Click any candle to rewind/jump replay there" : "";
+  syncToolButtons();
 }};
 rangeEl.oninput = () => {{ stopPlay(); setCursor(parseInt(rangeEl.value, 10), true); }};
 
@@ -516,22 +1001,411 @@ shell.addEventListener("keydown", (e) => {{
 canvas.addEventListener("wheel", (e) => {{
   e.preventDefault();
   const rect = canvas.getBoundingClientRect();
-  const plotW = rect.width - 78;
-  const mouseX = Math.min(plotW, Math.max(0, e.clientX - rect.left));
-  const distFromRight = (plotW - mouseX) / barWidth;
+  const x = e.clientX - rect.left;
+  const priceAxisW = 78;
+  const plotLeft = ySide === "left" ? priceAxisW : 0;
+  const plotRight = ySide === "left" ? rect.width : rect.width - priceAxisW;
+  const plotW = Math.max(200, rect.width - priceAxisW);
+
+  // Wheel on Y-axis strip: independent Y-axis vertical zoom
+  if ((ySide === "right" && x > plotRight) || (ySide === "left" && x < plotLeft)) {{
+    if (yLocked) return;
+    const curMin = yAutoScale ? lastScale.minP : manualMinP;
+    const curMax = yAutoScale ? lastScale.maxP : manualMaxP;
+    const mid = (curMin + curMax) * 0.5;
+    const factor = e.deltaY < 0 ? 0.86 : 1.16;
+    const half = Math.max((curMax - curMin) * 0.5 * factor, 1e-6);
+    yAutoScale = false;
+    manualMinP = mid - half;
+    manualMaxP = mid + half;
+    syncAxisButtons();
+    draw();
+    return;
+  }}
+
+  // Wheel on chart plot: independent X-axis horizontal zoom (leaves Y-axis untouched)
+  const localX = Math.min(plotW, Math.max(0, x - plotLeft));
+  const distFromRight = (plotW - localX) / barWidth;
   const anchorIdx = viewRight - distFromRight;
   const factor = e.deltaY < 0 ? 1.15 : 0.87;
-  barWidth = Math.max(3, Math.min(40, barWidth * factor));
-  viewRight = anchorIdx + (plotW - mouseX) / barWidth;
+  barWidth = Math.max(2, Math.min(45, barWidth * factor));
+  viewRight = anchorIdx + (plotW - localX) / barWidth;
+  xAutoScale = false;
+  syncAxisButtons();
   draw();
 }}, {{ passive: false }});
+
+function hitTestPos(x, y) {{
+  const {{ minP, maxP, plotH, plotLeft, plotW }} = lastScale;
+  const priceToY = (p) => plotH * (1 - (p - minP) / (maxP - minP));
+  const idxToX = (i) => plotLeft + plotW - (viewRight - i) * barWidth + barWidth * 0.5;
+  for (let k = posDrawings.length - 1; k >= 0; k--) {{
+    const d = posDrawings[k];
+    const i0 = findIndexAtOrBeforeTs(d.entry_ts);
+    const i1 = Math.max(i0 + 2, findIndexAtOrBeforeTs(d.end_ts));
+    const x0 = idxToX(i0);
+    const x1 = idxToX(i1);
+    if (x < x0 - 8 || x > x1 + 8) continue;
+    const yEnt = priceToY(d.entry_price);
+    const ySl = priceToY(d.stop_loss);
+    const yTp = priceToY(d.take_profit);
+    if (Math.abs(y - yTp) <= 8) return {{ id: d.drawing_id, mode: "tp" }};
+    if (Math.abs(y - ySl) <= 8) return {{ id: d.drawing_id, mode: "sl" }};
+    if (Math.abs(y - yEnt) <= 8) return {{ id: d.drawing_id, mode: "entry" }};
+    if (Math.abs(x - x1) <= 8 && y >= Math.min(yTp, ySl) && y <= Math.max(yTp, ySl)) return {{ id: d.drawing_id, mode: "right" }};
+    if (y >= Math.min(yTp, ySl) && y <= Math.max(yTp, ySl)) return {{ id: d.drawing_id, mode: "move" }};
+  }}
+  return null;
+}}
+
+// ── TradingView Left-Side Drawing Tools Engine (Trend Line Tools & Shape Tools) ──
+const DRAW_STORE_KEY = "trl_free_drawings_" + PAYLOAD.symbol;
+const TREND_TOOLS = new Set(["trend_line", "horizontal_line", "vertical_line", "ray", "extended_line", "horizontal_ray"]);
+const SHAPE_TOOLS = new Set(["rectangle", "ellipse", "triangle", "polyline", "brush"]);
+
+const btnCursorTool = document.getElementById("btnCursorTool");
+const grpTrendBtn = document.getElementById("grpTrendBtn");
+const grpShapeBtn = document.getElementById("grpShapeBtn");
+const flyTrend = document.getElementById("flyTrend");
+const flyShape = document.getElementById("flyShape");
+const drawColorInput = document.getElementById("drawColorInput");
+const drawWidthSel = document.getElementById("drawWidthSel");
+const drawStyleSel = document.getElementById("drawStyleSel");
+const btnDrawUndo = document.getElementById("btnDrawUndo");
+const btnDrawRedo = document.getElementById("btnDrawRedo");
+const btnDrawDup = document.getElementById("btnDrawDup");
+const btnDrawDel = document.getElementById("btnDrawDel");
+
+let activeDrawTool = null; // null = Cursor / Select mode
+let freeDrawings = [];
+let selectedDrawId = null;
+let draftDraw = null;
+let drawDrag = null; // {{ id, mode: "vertex"|"move", vIdx, startX, startY, origPts, origIdx0List }}
+let drawUndoStack = [];
+let drawRedoStack = [];
+
+function loadFreeDrawings() {{
+  try {{
+    if (window.parent && window.parent !== window && window.parent.__trlFreeDrawings && window.parent.__trlFreeDrawings[DRAW_STORE_KEY]) {{
+      freeDrawings = JSON.parse(JSON.stringify(window.parent.__trlFreeDrawings[DRAW_STORE_KEY]));
+      return;
+    }}
+  }} catch (e) {{}}
+  try {{
+    const raw = window.localStorage.getItem(DRAW_STORE_KEY);
+    if (raw) freeDrawings = JSON.parse(raw);
+  }} catch (e) {{}}
+}}
+
+function persistFreeDrawings() {{
+  try {{
+    if (window.parent && window.parent !== window) {{
+      window.parent.__trlFreeDrawings = window.parent.__trlFreeDrawings || {{}};
+      window.parent.__trlFreeDrawings[DRAW_STORE_KEY] = JSON.parse(JSON.stringify(freeDrawings));
+    }}
+  }} catch (e) {{}}
+  try {{
+    window.localStorage.setItem(DRAW_STORE_KEY, JSON.stringify(freeDrawings));
+  }} catch (e) {{}}
+}}
+
+function snapshotUndo() {{
+  drawUndoStack.push(JSON.stringify(freeDrawings));
+  if (drawUndoStack.length > 50) drawUndoStack.shift();
+  drawRedoStack = [];
+}}
+
+function syncDrawToolbar() {{
+  btnCursorTool.classList.toggle("active", !activeDrawTool);
+  grpTrendBtn.classList.toggle("active", activeDrawTool && TREND_TOOLS.has(activeDrawTool));
+  grpShapeBtn.classList.toggle("active", activeDrawTool && SHAPE_TOOLS.has(activeDrawTool));
+  document.querySelectorAll(".tv-flyout-item").forEach((el) => {{
+    el.classList.toggle("active", el.getAttribute("data-tool") === activeDrawTool);
+  }});
+  const sel = freeDrawings.find((d) => d.id === selectedDrawId);
+  if (sel) {{
+    drawColorInput.value = sel.color || "#38BDF8";
+    drawWidthSel.value = String(sel.width || 2);
+    drawStyleSel.value = sel.style || "solid";
+  }}
+}}
+
+loadFreeDrawings();
+syncDrawToolbar();
+
+btnCursorTool.onclick = () => {{
+  activeDrawTool = null;
+  draftDraw = null;
+  flyTrend.classList.remove("open");
+  flyShape.classList.remove("open");
+  cutHint.textContent = "";
+  syncDrawToolbar();
+  draw();
+}};
+grpTrendBtn.onclick = (e) => {{
+  e.stopPropagation();
+  const willOpen = !flyTrend.classList.contains("open");
+  flyShape.classList.remove("open");
+  flyTrend.classList.toggle("open", willOpen);
+}};
+grpShapeBtn.onclick = (e) => {{
+  e.stopPropagation();
+  const willOpen = !flyShape.classList.contains("open");
+  flyTrend.classList.remove("open");
+  flyShape.classList.toggle("open", willOpen);
+}};
+document.querySelectorAll(".tv-flyout-item").forEach((btn) => {{
+  btn.onclick = (e) => {{
+    e.stopPropagation();
+    activeDrawTool = btn.getAttribute("data-tool");
+    draftDraw = null;
+    placeMode = null;
+    cutMode = false;
+    btnCut.classList.remove("active");
+    canvas.classList.remove("cut-mode");
+    flyTrend.classList.remove("open");
+    flyShape.classList.remove("open");
+    cutHint.textContent = "DRAW MODE: " + activeDrawTool.replace(/_/g, " ").toUpperCase() + (activeDrawTool === "polyline" ? " (Double-click to finish)" : "");
+    syncToolButtons();
+    syncDrawToolbar();
+  }};
+}});
+window.addEventListener("click", () => {{
+  flyTrend.classList.remove("open");
+  flyShape.classList.remove("open");
+}});
+
+function applyStyleToSelected() {{
+  const sel = freeDrawings.find((d) => d.id === selectedDrawId);
+  if (!sel) return;
+  snapshotUndo();
+  sel.color = drawColorInput.value;
+  sel.width = Number(drawWidthSel.value) || 2;
+  sel.style = drawStyleSel.value;
+  persistFreeDrawings();
+  draw();
+}}
+drawColorInput.oninput = applyStyleToSelected;
+drawWidthSel.onchange = applyStyleToSelected;
+drawStyleSel.onchange = applyStyleToSelected;
+
+btnDrawUndo.onclick = () => {{
+  if (drawUndoStack.length === 0) return;
+  drawRedoStack.push(JSON.stringify(freeDrawings));
+  freeDrawings = JSON.parse(drawUndoStack.pop());
+  if (!freeDrawings.find((d) => d.id === selectedDrawId)) selectedDrawId = null;
+  persistFreeDrawings();
+  syncDrawToolbar();
+  draw();
+}};
+btnDrawRedo.onclick = () => {{
+  if (drawRedoStack.length === 0) return;
+  drawUndoStack.push(JSON.stringify(freeDrawings));
+  freeDrawings = JSON.parse(drawRedoStack.pop());
+  if (!freeDrawings.find((d) => d.id === selectedDrawId)) selectedDrawId = null;
+  persistFreeDrawings();
+  syncDrawToolbar();
+  draw();
+}};
+btnDrawDup.onclick = () => {{
+  const sel = freeDrawings.find((d) => d.id === selectedDrawId);
+  if (!sel) return;
+  snapshotUndo();
+  const copy = JSON.parse(JSON.stringify(sel));
+  copy.id = "drw_" + Math.random().toString(16).slice(2, 10);
+  const priceShift = (lastScale.maxP - lastScale.minP) * 0.03;
+  copy.points = copy.points.map((pt) => ({{ ts: pt.ts, price: Number((pt.price + priceShift).toFixed(DEC)) }}));
+  freeDrawings.push(copy);
+  selectedDrawId = copy.id;
+  persistFreeDrawings();
+  syncDrawToolbar();
+  draw();
+}};
+btnDrawDel.onclick = () => {{
+  if (!selectedDrawId) return;
+  snapshotUndo();
+  freeDrawings = freeDrawings.filter((d) => d.id !== selectedDrawId);
+  selectedDrawId = null;
+  persistFreeDrawings();
+  syncDrawToolbar();
+  draw();
+}};
+
+function ptToScreen(pt) {{
+  const idx = findIndexAtOrBeforeTs(pt.ts);
+  const x = lastScale.plotLeft + lastScale.plotW - (viewRight - idx) * barWidth + barWidth * 0.5;
+  const y = lastScale.plotH * (1 - (pt.price - lastScale.minP) / (lastScale.maxP - lastScale.minP));
+  return {{ x, y }};
+}}
+
+function screenToPt(x, y) {{
+  const plotRight = lastScale.plotLeft + lastScale.plotW;
+  const rawIdx = Math.floor(viewRight - (plotRight - x) / barWidth);
+  const idx = Math.max(0, Math.min(N - 1, rawIdx));
+  const price = lastScale.minP + (1 - y / lastScale.plotH) * (lastScale.maxP - lastScale.minP);
+  return {{ ts: CANDLES[idx].ts, price: Number(price.toFixed(DEC)) }};
+}}
+
+function distPointToSegment(px, py, x1, y1, x2, y2) {{
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const l2 = dx * dx + dy * dy;
+  if (l2 === 0) return Math.hypot(px - x1, py - y1);
+  const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / l2));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}}
+
+function hitTestFreeDrawing(x, y) {{
+  const plotRight = lastScale.plotLeft + lastScale.plotW;
+  for (let k = freeDrawings.length - 1; k >= 0; k--) {{
+    const d = freeDrawings[k];
+    const pts = d.points.map(ptToScreen);
+    if (d.type !== "brush") {{
+      for (let v = 0; v < pts.length; v++) {{
+        if (Math.hypot(x - pts[v].x, y - pts[v].y) <= 8) return {{ id: d.id, mode: "vertex", vIdx: v }};
+      }}
+    }}
+    if (d.type === "horizontal_line" && Math.abs(y - pts[0].y) <= 7) return {{ id: d.id, mode: "move" }};
+    if (d.type === "vertical_line" && Math.abs(x - pts[0].x) <= 7) return {{ id: d.id, mode: "move" }};
+    if (d.type === "horizontal_ray" && x >= pts[0].x - 6 && Math.abs(y - pts[0].y) <= 7) return {{ id: d.id, mode: "move" }};
+    if ((d.type === "trend_line" || d.type === "ray" || d.type === "extended_line") && pts.length >= 2) {{
+      if (d.type === "trend_line" && distPointToSegment(x, y, pts[0].x, pts[0].y, pts[1].x, pts[1].y) <= 7) return {{ id: d.id, mode: "move" }};
+      if (d.type === "ray" || d.type === "extended_line") {{
+        const dx = pts[1].x - pts[0].x;
+        const dy = pts[1].y - pts[0].y;
+        const ext = 2000;
+        const ax = d.type === "extended_line" ? pts[0].x - dx * ext : pts[0].x;
+        const ay = d.type === "extended_line" ? pts[0].y - dy * ext : pts[0].y;
+        const bx = pts[0].x + dx * ext;
+        const by = pts[0].y + dy * ext;
+        if (distPointToSegment(x, y, ax, ay, bx, by) <= 7) return {{ id: d.id, mode: "move" }};
+      }}
+    }}
+    if (d.type === "rectangle" && pts.length >= 2) {{
+      const minX = Math.min(pts[0].x, pts[1].x), maxX = Math.max(pts[0].x, pts[1].x);
+      const minY = Math.min(pts[0].y, pts[1].y), maxY = Math.max(pts[0].y, pts[1].y);
+      if (x >= minX - 6 && x <= maxX + 6 && y >= minY - 6 && y <= maxY + 6) return {{ id: d.id, mode: "move" }};
+    }}
+    if (d.type === "ellipse" && pts.length >= 2) {{
+      const cx = (pts[0].x + pts[1].x) * 0.5, cy = (pts[0].y + pts[1].y) * 0.5;
+      const rx = Math.max(8, Math.abs(pts[1].x - pts[0].x) * 0.5), ry = Math.max(8, Math.abs(pts[1].y - pts[0].y) * 0.5);
+      const norm = ((x - cx) * (x - cx)) / (rx * rx) + ((y - cy) * (y - cy)) / (ry * ry);
+      if (norm <= 1.25) return {{ id: d.id, mode: "move" }};
+    }}
+    if ((d.type === "triangle" || d.type === "polyline" || d.type === "brush") && pts.length >= 2) {{
+      for (let i = 0; i < pts.length - 1; i++) {{
+        if (distPointToSegment(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <= 8) return {{ id: d.id, mode: "move" }};
+      }}
+      if (d.type === "triangle" && pts.length === 3 && distPointToSegment(x, y, pts[2].x, pts[2].y, pts[0].x, pts[0].y) <= 8) return {{ id: d.id, mode: "move" }};
+    }}
+  }}
+  return null;
+}}
+
+canvas.addEventListener("dblclick", () => {{
+  if (draftDraw && draftDraw.type === "polyline" && draftDraw.points.length >= 2) {{
+    snapshotUndo();
+    freeDrawings.push(draftDraw);
+    selectedDrawId = draftDraw.id;
+    draftDraw = null;
+    activeDrawTool = null;
+    cutHint.textContent = "";
+    persistFreeDrawings();
+    syncDrawToolbar();
+    draw();
+  }}
+}});
 
 canvas.addEventListener("mousedown", (e) => {{
   const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left;
-  const plotW = rect.width - 78;
-  if (cutMode && x <= plotW) {{
-    const idx = Math.floor(viewRight - (plotW - x) / barWidth);
+  const y = e.clientY - rect.top;
+  const priceAxisW = 78;
+  const plotLeft = ySide === "left" ? priceAxisW : 0;
+  const plotRight = ySide === "left" ? rect.width : rect.width - priceAxisW;
+  const plotW = Math.max(200, rect.width - priceAxisW);
+  const inPlot = x >= plotLeft && x <= plotRight && y <= lastScale.plotH;
+  const yToPrice = (yy) => lastScale.minP + (1 - yy / lastScale.plotH) * (lastScale.maxP - lastScale.minP);
+
+  // Active Left-Toolbar Drawing Creation
+  if (activeDrawTool && inPlot) {{
+    const pt = screenToPt(x, y);
+    if (activeDrawTool === "horizontal_line" || activeDrawTool === "vertical_line" || activeDrawTool === "horizontal_ray") {{
+      snapshotUndo();
+      const obj = {{ id: "drw_" + Math.random().toString(16).slice(2, 10), type: activeDrawTool, points: [pt], color: drawColorInput.value, width: Number(drawWidthSel.value) || 2, style: drawStyleSel.value }};
+      freeDrawings.push(obj);
+      selectedDrawId = obj.id;
+      activeDrawTool = null;
+      cutHint.textContent = "";
+      persistFreeDrawings();
+      syncDrawToolbar();
+      draw();
+      return;
+    }}
+    if (activeDrawTool === "brush") {{
+      draftDraw = {{ id: "drw_" + Math.random().toString(16).slice(2, 10), type: "brush", points: [pt], color: drawColorInput.value, width: Number(drawWidthSel.value) || 2, style: drawStyleSel.value }};
+      draw();
+      return;
+    }}
+    if (activeDrawTool === "polyline") {{
+      if (!draftDraw) {{
+        draftDraw = {{ id: "drw_" + Math.random().toString(16).slice(2, 10), type: "polyline", points: [pt], color: drawColorInput.value, width: Number(drawWidthSel.value) || 2, style: drawStyleSel.value }};
+      }} else {{
+        draftDraw.points.push(pt);
+      }}
+      draw();
+      return;
+    }}
+    if (activeDrawTool === "triangle") {{
+      if (!draftDraw) {{
+        draftDraw = {{ id: "drw_" + Math.random().toString(16).slice(2, 10), type: "triangle", points: [pt], color: drawColorInput.value, width: Number(drawWidthSel.value) || 2, style: drawStyleSel.value }};
+      }} else if (draftDraw.points.length < 2) {{
+        draftDraw.points.push(pt);
+      }} else {{
+        draftDraw.points.push(pt);
+        snapshotUndo();
+        freeDrawings.push(draftDraw);
+        selectedDrawId = draftDraw.id;
+        draftDraw = null;
+        activeDrawTool = null;
+        cutHint.textContent = "";
+        persistFreeDrawings();
+        syncDrawToolbar();
+      }}
+      draw();
+      return;
+    }}
+    // 2-point tools: trend_line, ray, extended_line, rectangle, ellipse
+    if (!draftDraw) {{
+      draftDraw = {{ id: "drw_" + Math.random().toString(16).slice(2, 10), type: activeDrawTool, points: [pt, pt], color: drawColorInput.value, width: Number(drawWidthSel.value) || 2, style: drawStyleSel.value }};
+    }} else {{
+      draftDraw.points[1] = pt;
+      snapshotUndo();
+      freeDrawings.push(draftDraw);
+      selectedDrawId = draftDraw.id;
+      draftDraw = null;
+      activeDrawTool = null;
+      cutHint.textContent = "";
+      persistFreeDrawings();
+      syncDrawToolbar();
+    }}
+    draw();
+    return;
+  }}
+
+  // Drag on Y-axis strip -> independent vertical Y-axis zoom
+  if (!inPlot && y <= lastScale.plotH && !yLocked) {{
+    yAxisDrag = true;
+    dragStartY = y;
+    dragStartMinP = yAutoScale ? lastScale.minP : manualMinP;
+    dragStartMaxP = yAutoScale ? lastScale.maxP : manualMaxP;
+    yAutoScale = false;
+    syncAxisButtons();
+    return;
+  }}
+
+  if (cutMode && inPlot) {{
+    const idx = Math.floor(viewRight - (plotRight - x) / barWidth);
     const clamped = Math.max(1, Math.min(N, idx + 1));
     stopPlay();
     setCursor(clamped, false);
@@ -541,22 +1415,207 @@ canvas.addEventListener("mousedown", (e) => {{
     cutHint.textContent = "";
     return;
   }}
-  dragging = true;
-  dragStartX = e.clientX;
-  dragStartRight = viewRight;
-}});
 
-window.addEventListener("mouseup", () => {{ dragging = false; }});
-window.addEventListener("mousemove", (e) => {{
-  const rect = canvas.getBoundingClientRect();
-  if (dragging) {{
-    const dx = e.clientX - dragStartX;
-    viewRight = dragStartRight - dx / barWidth;
+  if (placeMode && inPlot) {{
+    const rawIdx = Math.floor(viewRight - (plotRight - x) / barWidth);
+    const i0 = Math.max(0, Math.min(cursor - 1, rawIdx));
+    const i1 = Math.min(N - 1, i0 + 12);
+    const entPrice = yToPrice(y);
+    const riskSpan = Math.max(SPEC.point_size * 50, (lastScale.maxP - lastScale.minP) * 0.14);
+    const newPos = {{
+      drawing_id: "pos_" + Math.random().toString(16).slice(2, 10),
+      symbol: PAYLOAD.symbol,
+      direction: placeMode,
+      entry_ts: CANDLES[i0].ts,
+      end_ts: CANDLES[i1].ts > CANDLES[i0].ts ? CANDLES[i1].ts : CANDLES[i0].ts + 3600 * 12,
+      entry_price: Number(entPrice.toFixed(DEC)),
+      stop_loss: Number((placeMode === "long" ? entPrice - riskSpan : entPrice + riskSpan).toFixed(DEC)),
+      take_profit: Number((placeMode === "long" ? entPrice + riskSpan * 2.2 : entPrice - riskSpan * 2.2).toFixed(DEC)),
+      account_balance: 10000,
+      risk_pct: 1.0,
+      account_currency: "USD",
+      quantity_override_lots: null,
+      locked: false,
+    }};
+    posDrawings.push(newPos);
+    selectedPosId = newPos.drawing_id;
+    placeMode = null;
+    cutHint.textContent = "";
+    savePosDrawings(); syncToolButtons(); draw();
+    return;
+  }}
+
+  const hitFree = inPlot ? hitTestFreeDrawing(x, y) : null;
+  if (hitFree) {{
+    selectedDrawId = hitFree.id;
+    syncDrawToolbar();
+    const d = freeDrawings.find((item) => item.id === hitFree.id);
+    if (d) {{
+      snapshotUndo();
+      drawDrag = {{
+        id: hitFree.id,
+        mode: hitFree.mode,
+        vIdx: hitFree.vIdx || 0,
+        startX: x,
+        startY: y,
+        origPts: JSON.parse(JSON.stringify(d.points)),
+        origIdxList: d.points.map((pt) => findIndexAtOrBeforeTs(pt.ts)),
+      }};
+    }}
     draw();
     return;
   }}
+
+  const hit = inPlot ? hitTestPos(x, y) : null;
+  if (hit) {{
+    selectedPosId = hit.id;
+    syncToolButtons();
+    const d = posDrawings.find((p) => p.drawing_id === hit.id);
+    if (d && !d.locked) {{
+      posDrag = {{
+        id: hit.id,
+        mode: hit.mode,
+        startX: x,
+        startY: y,
+        orig: JSON.parse(JSON.stringify(d)),
+        origIdx0: findIndexAtOrBeforeTs(d.entry_ts),
+        origIdx1: Math.max(findIndexAtOrBeforeTs(d.entry_ts) + 2, findIndexAtOrBeforeTs(d.end_ts)),
+      }};
+    }}
+    draw();
+    return;
+  }}
+
+  dragging = true;
+  dragStartX = e.clientX;
+  dragStartY = y;
+  dragStartRight = viewRight;
+  dragStartMinP = yAutoScale ? lastScale.minP : manualMinP;
+  dragStartMaxP = yAutoScale ? lastScale.maxP : manualMaxP;
+}});
+
+window.addEventListener("mouseup", () => {{
+  if (draftDraw && draftDraw.type === "brush" && draftDraw.points.length >= 2) {{
+    snapshotUndo();
+    freeDrawings.push(draftDraw);
+    selectedDrawId = draftDraw.id;
+    draftDraw = null;
+    activeDrawTool = null;
+    cutHint.textContent = "";
+    persistFreeDrawings();
+    syncDrawToolbar();
+    draw();
+  }}
+  if (drawDrag) {{
+    persistFreeDrawings();
+    drawDrag = null;
+  }}
+  if (posDrag) {{
+    savePosDrawings();
+    posDrag = null;
+  }}
+  dragging = false;
+  yAxisDrag = false;
+}});
+window.addEventListener("mousemove", (e) => {{
+  const rect = canvas.getBoundingClientRect();
   const x = e.clientX - rect.left;
   const y = e.clientY - rect.top;
+
+  if (draftDraw && draftDraw.type === "brush") {{
+    const pt = screenToPt(x, y);
+    const last = draftDraw.points[draftDraw.points.length - 1];
+    if (!last || last.ts !== pt.ts || Math.abs(last.price - pt.price) > (lastScale.maxP - lastScale.minP) * 0.002) {{
+      draftDraw.points.push(pt);
+      draw();
+    }}
+    return;
+  }}
+  if (draftDraw && draftDraw.type !== "polyline" && draftDraw.type !== "triangle") {{
+    draftDraw.points[1] = screenToPt(x, y);
+    draw();
+  }}
+
+  if (drawDrag) {{
+    const d = freeDrawings.find((item) => item.id === drawDrag.id);
+    if (d) {{
+      const dp = ((drawDrag.startY - y) / lastScale.plotH) * (lastScale.maxP - lastScale.minP);
+      const dBars = Math.round((x - drawDrag.startX) / barWidth);
+      if (drawDrag.mode === "vertex") {{
+        d.points[drawDrag.vIdx] = screenToPt(x, y);
+      }} else {{
+        d.points = drawDrag.origPts.map((pt, idx) => {{
+          const newI = Math.max(0, Math.min(N - 1, drawDrag.origIdxList[idx] + dBars));
+          return {{ ts: CANDLES[newI].ts, price: Number((pt.price + dp).toFixed(DEC)) }};
+        }});
+      }}
+      draw();
+      return;
+    }}
+  }}
+
+  if (yAxisDrag) {{
+    const dy = y - dragStartY;
+    const mid = (dragStartMinP + dragStartMaxP) * 0.5;
+    const factor = Math.max(0.2, Math.min(5.0, Math.exp(dy * 0.008)));
+    const half = Math.max((dragStartMaxP - dragStartMinP) * 0.5 * factor, 1e-6);
+    manualMinP = mid - half;
+    manualMaxP = mid + half;
+    draw();
+    return;
+  }}
+
+  if (posDrag) {{
+    const d = posDrawings.find((p) => p.drawing_id === posDrag.id);
+    if (d) {{
+      const dp = ((posDrag.startY - y) / lastScale.plotH) * (lastScale.maxP - lastScale.minP);
+      const minGap = Math.max(SPEC.point_size || 0.0001, (lastScale.maxP - lastScale.minP) * 0.01);
+      const isLong = d.direction === "long";
+      if (posDrag.mode === "tp") {{
+        const nextTp = posDrag.orig.take_profit + dp;
+        d.take_profit = Number((isLong ? Math.max(d.entry_price + minGap, nextTp) : Math.min(d.entry_price - minGap, nextTp)).toFixed(DEC));
+      }} else if (posDrag.mode === "sl") {{
+        const nextSl = posDrag.orig.stop_loss + dp;
+        d.stop_loss = Number((isLong ? Math.min(d.entry_price - minGap, nextSl) : Math.max(d.entry_price + minGap, nextSl)).toFixed(DEC));
+      }} else if (posDrag.mode === "entry") {{
+        const nextEnt = posDrag.orig.entry_price + dp;
+        if (isLong && nextEnt > d.stop_loss + minGap && nextEnt < d.take_profit - minGap) d.entry_price = Number(nextEnt.toFixed(DEC));
+        if (!isLong && nextEnt < d.stop_loss - minGap && nextEnt > d.take_profit + minGap) d.entry_price = Number(nextEnt.toFixed(DEC));
+      }} else if (posDrag.mode === "right") {{
+        const dBars = Math.round((x - posDrag.startX) / barWidth);
+        const newI1 = Math.max(posDrag.origIdx0 + 2, Math.min(N - 1, posDrag.origIdx1 + dBars));
+        d.end_ts = CANDLES[newI1].ts;
+      }} else if (posDrag.mode === "move") {{
+        const dBars = Math.round((x - posDrag.startX) / barWidth);
+        const span = posDrag.origIdx1 - posDrag.origIdx0;
+        const newI0 = Math.max(0, Math.min(N - 1 - span, posDrag.origIdx0 + dBars));
+        const newI1 = Math.min(N - 1, newI0 + span);
+        d.entry_ts = CANDLES[newI0].ts;
+        d.end_ts = CANDLES[newI1].ts;
+        d.entry_price = Number((posDrag.orig.entry_price + dp).toFixed(DEC));
+        d.stop_loss = Number((posDrag.orig.stop_loss + dp).toFixed(DEC));
+        d.take_profit = Number((posDrag.orig.take_profit + dp).toFixed(DEC));
+      }}
+      draw();
+      return;
+    }}
+  }}
+
+  if (dragging) {{
+    const dx = e.clientX - dragStartX;
+    viewRight = dragStartRight - dx / barWidth;
+    if (Math.abs(dx) > 2 && xAutoScale) {{
+      xAutoScale = false;
+      syncAxisButtons();
+    }}
+    if (!yAutoScale && !yLocked) {{
+      const dp = ((y - dragStartY) / lastScale.plotH) * (dragStartMaxP - dragStartMinP);
+      manualMinP = dragStartMinP + dp;
+      manualMaxP = dragStartMaxP + dp;
+    }}
+    draw();
+    return;
+  }}
   if (x >= 0 && x <= rect.width && y >= 0 && y <= rect.height) {{
     hoverX = x; hoverY = y;
     draw();
@@ -576,9 +1635,12 @@ function draw() {{
 
   const W = rect.width;
   const H = rect.height;
-  const rightAxisW = 78;
+  const priceAxisW = 78;
   const bottomAxisH = 26;
-  const plotW = W - rightAxisW;
+  const plotLeft = ySide === "left" ? priceAxisW : 0;
+  const plotW = W - priceAxisW;
+  const plotRight = plotLeft + plotW;
+  const axisX = ySide === "left" ? 0 : plotW;
   const plotH = H - bottomAxisH;
 
   ctx.fillStyle = "#1E2028";
@@ -589,9 +1651,9 @@ function draw() {{
   const startIdx = Math.max(0, Math.floor(leftFloat));
   const endIdx = Math.min(cursor - 1, Math.ceil(viewRight));
 
-  const idxToX = (i) => plotW - (viewRight - i) * barWidth + barWidth * 0.5;
+  const idxToX = (i) => plotLeft + plotW - (viewRight - i) * barWidth + barWidth * 0.5;
 
-  // Determine Y price scale from visible revealed candles + active SL/TP if in view
+  // Determine Y price scale (independent Y-axis Auto Scale vs Manual Scale)
   let minP = Infinity, maxP = -Infinity, maxV = 0;
   for (let i = startIdx; i <= endIdx; i++) {{
     const c = CANDLES[i];
@@ -599,27 +1661,46 @@ function draw() {{
     if (c.h > maxP) maxP = c.h;
     if (c.v > maxV) maxV = c.v;
   }}
-  if (TRADE && (cursor - 1) >= TRADE.entry_idx && TRADE.entry_idx <= endIdx && TRADE.exit_idx >= startIdx) {{
-    if (TRADE.stop_loss !== null) {{ minP = Math.min(minP, TRADE.stop_loss); maxP = Math.max(maxP, TRADE.stop_loss); }}
-    if (TRADE.take_profit !== null) {{ minP = Math.min(minP, TRADE.take_profit); maxP = Math.max(maxP, TRADE.take_profit); }}
+  if (yAutoScale) {{
+    if (TRADE && (cursor - 1) >= TRADE.entry_idx && TRADE.entry_idx <= endIdx && TRADE.exit_idx >= startIdx) {{
+      if (TRADE.stop_loss !== null) {{ minP = Math.min(minP, TRADE.stop_loss); maxP = Math.max(maxP, TRADE.stop_loss); }}
+      if (TRADE.take_profit !== null) {{ minP = Math.min(minP, TRADE.take_profit); maxP = Math.max(maxP, TRADE.take_profit); }}
+    }}
+    if (!isFinite(minP) || !isFinite(maxP)) {{ minP = 0; maxP = 1; }}
+    const pad = Math.max((maxP - minP) * 0.12, 1e-5);
+    minP -= pad; maxP += pad;
+  }} else if (manualMinP !== null && manualMaxP !== null && manualMaxP > manualMinP) {{
+    minP = manualMinP;
+    maxP = manualMaxP;
+  }} else {{
+    if (!isFinite(minP) || !isFinite(maxP)) {{ minP = 0; maxP = 1; }}
+    const pad = Math.max((maxP - minP) * 0.12, 1e-5);
+    minP -= pad; maxP += pad;
   }}
-  if (!isFinite(minP) || !isFinite(maxP)) {{ minP = 0; maxP = 1; }}
-  const pad = Math.max((maxP - minP) * 0.12, 1e-5);
-  minP -= pad; maxP += pad;
+
   const priceToY = (p) => plotH * (1 - (p - minP) / (maxP - minP));
   const yToPrice = (y) => minP + (1 - y / plotH) * (maxP - minP);
+  lastScale = {{ minP, maxP, plotH, plotW, plotLeft }};
+  if (document.activeElement !== yMinInput && document.activeElement !== yMaxInput) {{
+    yMinInput.value = minP.toFixed(DEC);
+    yMaxInput.value = maxP.toFixed(DEC);
+  }}
 
   ctx.save();
   ctx.beginPath();
-  ctx.rect(0, 0, plotW, plotH);
+  ctx.rect(plotLeft, 0, plotW, plotH);
   ctx.clip();
 
-  // Horizontal grid lines
+  // Horizontal grid lines at nice instrument-adapted price intervals
+  const priceStep = nicePriceStep(maxP - minP, Math.max(4, Math.floor(plotH / 55)));
+  const firstTick = Math.ceil(minP / priceStep) * priceStep;
   ctx.strokeStyle = "#2A2C37";
   ctx.lineWidth = 1;
-  for (let g = 1; g <= 5; g++) {{
-    const gy = (plotH / 6) * g;
-    ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(plotW, gy); ctx.stroke();
+  for (let p = firstTick; p <= maxP; p += priceStep) {{
+    const gy = priceToY(p);
+    if (gy >= 2 && gy <= plotH - 2) {{
+      ctx.beginPath(); ctx.moveTo(plotLeft, gy); ctx.lineTo(plotRight, gy); ctx.stroke();
+    }}
   }}
 
   // Session backgrounds
@@ -771,6 +1852,152 @@ function draw() {{
     ctx.fillText("EXIT", xx + 7, yx + 4);
   }}
 
+  // Interactive Long / Short Position Drawings (anchored to market timestamps & prices)
+  for (const d of posDrawings) {{
+    const i0 = findIndexAtOrBeforeTs(d.entry_ts);
+    const i1 = Math.max(i0 + 2, findIndexAtOrBeforeTs(d.end_ts));
+    const x0 = idxToX(i0);
+    const x1 = Math.max(x0 + 40, idxToX(i1));
+    const wBox = x1 - x0;
+    const yEnt = priceToY(d.entry_price);
+    const yTp = priceToY(d.take_profit);
+    const ySl = priceToY(d.stop_loss);
+    const isSel = d.drawing_id === selectedPosId;
+    const m = computeJsPosMetrics(d);
+
+    // Green Take Profit zone
+    ctx.fillStyle = isSel ? "rgba(22, 163, 74, 0.24)" : "rgba(22, 163, 74, 0.16)";
+    ctx.fillRect(x0, Math.min(yEnt, yTp), wBox, Math.abs(yTp - yEnt));
+    ctx.strokeStyle = "#16A34A";
+    ctx.lineWidth = isSel ? 1.8 : 1.2;
+    ctx.strokeRect(x0, Math.min(yEnt, yTp), wBox, Math.abs(yTp - yEnt));
+
+    // Red Stop Loss zone
+    ctx.fillStyle = isSel ? "rgba(239, 68, 68, 0.24)" : "rgba(239, 68, 68, 0.16)";
+    ctx.fillRect(x0, Math.min(yEnt, ySl), wBox, Math.abs(ySl - yEnt));
+    ctx.strokeStyle = "#EF4444";
+    ctx.lineWidth = isSel ? 1.8 : 1.2;
+    ctx.strokeRect(x0, Math.min(yEnt, ySl), wBox, Math.abs(ySl - yEnt));
+
+    // Entry line
+    ctx.strokeStyle = "#FFFFFF";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath(); ctx.moveTo(x0, yEnt); ctx.lineTo(x1, yEnt); ctx.stroke();
+
+    // Target, Stop & Center info labels
+    const tpTxt = `Target: ${{d.take_profit.toFixed(DEC)}} (${{m.tpPts}} pts, ${{m.tpPct.toFixed(2)}}%) · $${{m.rewardAmt.toFixed(2)}}`;
+    const slTxt = `Stop: ${{d.stop_loss.toFixed(DEC)}} (${{m.slPts}} pts, ${{m.slPct.toFixed(2)}}%) · -$${{m.riskAmt.toFixed(2)}}`;
+    const ctrTxt = `${{d.direction.toUpperCase()}} · Open P&L: ${{m.openPnl >= 0 ? "+" : ""}}$${{m.openPnl.toFixed(2)}} · Qty: ${{m.lots.toFixed(2)}} · R:R ${{m.rr.toFixed(2)}}`;
+
+    ctx.font = "600 10px ui-monospace, monospace";
+    ctx.textAlign = "left";
+    const tpLabelY = d.direction === "long" ? Math.max(14, yTp - 5) : Math.min(plotH - 6, yTp + 13);
+    const slLabelY = d.direction === "long" ? Math.min(plotH - 6, ySl + 13) : Math.max(14, ySl - 5);
+
+    ctx.fillStyle = "rgba(22, 163, 74, 0.92)";
+    ctx.fillRect(x0, tpLabelY - 11, Math.min(wBox + 140, ctx.measureText(tpTxt).width + 10), 14);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText(tpTxt, x0 + 4, tpLabelY - 1);
+
+    ctx.fillStyle = "rgba(239, 68, 68, 0.92)";
+    ctx.fillRect(x0, slLabelY - 11, Math.min(wBox + 140, ctx.measureText(slTxt).width + 10), 14);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText(slTxt, x0 + 4, slLabelY - 1);
+
+    ctx.fillStyle = "rgba(44, 46, 57, 0.92)";
+    ctx.fillRect(x0, yEnt - 8, Math.min(wBox + 160, ctx.measureText(ctrTxt).width + 10), 15);
+    ctx.strokeStyle = "#565866";
+    ctx.strokeRect(x0, yEnt - 8, Math.min(wBox + 160, ctx.measureText(ctrTxt).width + 10), 15);
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillText(ctrTxt, x0 + 4, yEnt + 3);
+
+    // Draggable handles when selected & unlocked
+    if (isSel && !d.locked) {{
+      for (const [hx, hy, clr] of [[x0 + wBox * 0.5, yTp, "#16A34A"], [x0 + wBox * 0.5, ySl, "#EF4444"], [x0, yEnt, "#FFFFFF"], [x1, yEnt, "#38BDF8"]]) {{
+        ctx.fillStyle = clr;
+        ctx.beginPath(); ctx.arc(hx, hy, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#1E2028"; ctx.lineWidth = 1.2; ctx.stroke();
+      }}
+    }}
+  }}
+
+  // Render Left-Toolbar Trend Line & Shape Drawings (market-coordinate anchored)
+  function renderFreeDrawing(d, isDraft = false) {{
+    if (!d || !d.points || d.points.length === 0) return;
+    const pts = d.points.map(ptToScreen);
+    const isSel = !isDraft && d.id === selectedDrawId;
+    ctx.save();
+    ctx.strokeStyle = d.color || "#38BDF8";
+    ctx.lineWidth = d.width || 2;
+    if (d.style === "dashed") ctx.setLineDash([7, 5]);
+    else if (d.style === "dotted") ctx.setLineDash([2, 4]);
+    else ctx.setLineDash([]);
+
+    if (d.type === "horizontal_line") {{
+      ctx.beginPath(); ctx.moveTo(plotLeft, pts[0].y); ctx.lineTo(plotRight, pts[0].y); ctx.stroke();
+    }} else if (d.type === "vertical_line") {{
+      ctx.beginPath(); ctx.moveTo(pts[0].x, 0); ctx.lineTo(pts[0].x, plotH); ctx.stroke();
+    }} else if (d.type === "horizontal_ray") {{
+      ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(plotRight, pts[0].y); ctx.stroke();
+    }} else if (d.type === "trend_line" && pts.length >= 2) {{
+      ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); ctx.lineTo(pts[1].x, pts[1].y); ctx.stroke();
+    }} else if ((d.type === "ray" || d.type === "extended_line") && pts.length >= 2) {{
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      const ext = 2000;
+      const ax = d.type === "extended_line" ? pts[0].x - dx * ext : pts[0].x;
+      const ay = d.type === "extended_line" ? pts[0].y - dy * ext : pts[0].y;
+      const bx = pts[0].x + dx * ext;
+      const by = pts[0].y + dy * ext;
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+    }} else if (d.type === "rectangle" && pts.length >= 2) {{
+      const rx = Math.min(pts[0].x, pts[1].x);
+      const ry = Math.min(pts[0].y, pts[1].y);
+      const rw = Math.abs(pts[1].x - pts[0].x);
+      const rh = Math.abs(pts[1].y - pts[0].y);
+      ctx.fillStyle = (d.color || "#38BDF8") + "26";
+      ctx.fillRect(rx, ry, rw, rh);
+      ctx.strokeRect(rx, ry, rw, rh);
+    }} else if (d.type === "ellipse" && pts.length >= 2) {{
+      const cx = (pts[0].x + pts[1].x) * 0.5;
+      const cy = (pts[0].y + pts[1].y) * 0.5;
+      const rx = Math.max(2, Math.abs(pts[1].x - pts[0].x) * 0.5);
+      const ry = Math.max(2, Math.abs(pts[1].y - pts[0].y) * 0.5);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fillStyle = (d.color || "#38BDF8") + "26";
+      ctx.fill();
+      ctx.stroke();
+    }} else if (d.type === "triangle") {{
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      if (pts.length === 3) {{
+        ctx.closePath();
+        ctx.fillStyle = (d.color || "#38BDF8") + "26";
+        ctx.fill();
+      }}
+      ctx.stroke();
+    }} else if ((d.type === "polyline" || d.type === "brush") && pts.length >= 2) {{
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+      ctx.stroke();
+    }}
+
+    if (isSel && d.type !== "brush") {{
+      ctx.setLineDash([]);
+      for (const pt of pts) {{
+        ctx.fillStyle = "#FFFFFF";
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "#D8125B"; ctx.lineWidth = 1.5; ctx.stroke();
+      }}
+    }}
+    ctx.restore();
+  }}
+  for (const fd of freeDrawings) renderFreeDrawing(fd, false);
+  if (draftDraw) renderFreeDrawing(draftDraw, true);
+
   // Blue vertical replay marker & horizontal dotted instantaneous price line
   if (cursor <= N) {{
     const xf = idxToX(cursor - 1) + barWidth * 0.5;
@@ -783,7 +2010,7 @@ function draw() {{
     ctx.strokeStyle = "#D8125B";
     ctx.lineWidth = 1.25;
     ctx.setLineDash([2, 3]);
-    ctx.beginPath(); ctx.moveTo(0, yLive); ctx.lineTo(plotW, yLive); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(plotLeft, yLive); ctx.lineTo(plotRight, yLive); ctx.stroke();
     ctx.setLineDash([]);
   }}
 
@@ -796,7 +2023,7 @@ function draw() {{
     const legendTxt80 = "SMA80: " + s80;
     ctx.font = "600 11px ui-monospace, monospace";
     const boxW = 248;
-    const boxX = Math.max(12, plotW - boxW - 10);
+    const boxX = Math.max(plotLeft + 12, plotRight - boxW - 10);
     ctx.fillStyle = "rgba(44, 46, 57, 0.85)";
     ctx.fillRect(boxX, 10, boxW, 22);
     ctx.strokeStyle = "#454753";
@@ -811,62 +2038,113 @@ function draw() {{
 
   ctx.restore();
 
-  // Right price axis
+  // Vertical Price Axis (Right or Left)
   ctx.fillStyle = "#23252E";
-  ctx.fillRect(plotW, 0, rightAxisW, plotH);
+  ctx.fillRect(axisX, 0, priceAxisW, plotH);
   ctx.strokeStyle = "#454753";
-  ctx.beginPath(); ctx.moveTo(plotW, 0); ctx.lineTo(plotW, plotH); ctx.stroke();
+  const borderX = ySide === "left" ? priceAxisW : plotW;
+  ctx.beginPath(); ctx.moveTo(borderX, 0); ctx.lineTo(borderX, plotH); ctx.stroke();
   ctx.fillStyle = "#B8BAC6";
   ctx.font = "11px monospace";
   ctx.textAlign = "left";
-  for (let g = 1; g <= 5; g++) {{
-    const gy = (plotH / 6) * g;
-    ctx.fillText(yToPrice(gy).toFixed(DEC), plotW + 6, gy + 4);
+  for (let p = firstTick; p <= maxP; p += priceStep) {{
+    const gy = priceToY(p);
+    if (gy >= 10 && gy <= plotH - 8) {{
+      ctx.fillText(p.toFixed(DEC), axisX + 6, gy + 4);
+    }}
   }}
 
-  // Current live price tag on right axis
-  const lastClose = CANDLES[cursor - 1].c;
-  const yLast = priceToY(lastClose);
-  ctx.fillStyle = "#D8125B";
-  ctx.fillRect(plotW + 1, yLast - 9, rightAxisW - 3, 18);
-  ctx.fillStyle = "#FFFFFF";
-  ctx.font = "bold 11px monospace";
-  ctx.fillText(lastClose.toFixed(DEC), plotW + 6, yLast + 4);
+  function drawPriceTag(priceVal, bgClr, txtClr) {{
+    if (priceVal === null || priceVal === undefined || !isFinite(priceVal)) return;
+    const yy = priceToY(priceVal);
+    if (yy < 0 || yy > plotH) return;
+    ctx.fillStyle = bgClr;
+    ctx.fillRect(axisX + 1, yy - 9, priceAxisW - 3, 18);
+    ctx.fillStyle = txtClr;
+    ctx.font = "bold 11px monospace";
+    ctx.textAlign = "left";
+    ctx.fillText(Number(priceVal).toFixed(DEC), axisX + 6, yy + 4);
+  }}
 
-  // Bottom time axis
+  // Highlight Entry, SL & TP levels on price axis
+  const activePos = posDrawings.find((p) => p.drawing_id === selectedPosId);
+  if (activePos) {{
+    drawPriceTag(activePos.take_profit, "#16A34A", "#FFFFFF");
+    drawPriceTag(activePos.stop_loss, "#EF4444", "#FFFFFF");
+    drawPriceTag(activePos.entry_price, "#454753", "#FFFFFF");
+  }} else if (TRADE && (cursor - 1) >= TRADE.entry_idx) {{
+    drawPriceTag(TRADE.take_profit, "#16A34A", "#FFFFFF");
+    drawPriceTag(TRADE.stop_loss, "#EF4444", "#FFFFFF");
+    drawPriceTag(TRADE.entry_price, "#454753", "#FFFFFF");
+  }}
+
+  // Current live replay price tag on axis
+  const lastClose = CANDLES[cursor - 1].c;
+  drawPriceTag(lastClose, "#D8125B", "#FFFFFF");
+
+  // Bottom Horizontal Date-Time Axis (X-axis)
   ctx.fillStyle = "#23252E";
   ctx.fillRect(0, plotH, W, bottomAxisH);
   ctx.strokeStyle = "#454753";
   ctx.beginPath(); ctx.moveTo(0, plotH); ctx.lineTo(W, plotH); ctx.stroke();
-  ctx.fillStyle = "#B8BAC6";
   ctx.font = "11px monospace";
   ctx.textAlign = "center";
-  const labelStep = Math.max(1, Math.ceil(115 / barWidth));
-  for (let i = startIdx; i <= endIdx; i += labelStep) {{
+  let lastLabelX = -1e9;
+  let prevDay = null;
+  for (let i = startIdx; i <= endIdx; i++) {{
     const x = idxToX(i);
-    if (x > 35 && x < plotW - 35) {{
-      ctx.fillText(CANDLES[i].t.slice(5), x, plotH + 17);
+    if (x < plotLeft + 38 || x > plotRight - 38) continue;
+    const dKey = dayKey(CANDLES[i].ts, tzName);
+    const isDayBoundary = prevDay !== null && dKey !== prevDay;
+    if (x - lastLabelX >= 82 || (isDayBoundary && x - lastLabelX >= 52)) {{
+      const lbl = formatAxisTs(CANDLES[i].ts, PAYLOAD.timeframe, tzName, isDayBoundary);
+      ctx.fillStyle = isDayBoundary ? "#FFFFFF" : "#B8BAC6";
+      ctx.font = isDayBoundary ? "bold 11px monospace" : "11px monospace";
+      ctx.fillText(lbl, x, plotH + 17);
+      lastLabelX = x;
+      prevDay = dKey;
     }}
   }}
 
-  // Crosshair & OHLCV HUD
-  if (hoverX !== null && hoverY !== null && hoverX <= plotW && hoverY <= plotH) {{
+  // Highlight current replay candle timestamp on X-axis
+  if (cursor >= 1 && cursor <= N) {{
+    const rx = idxToX(cursor - 1);
+    if (rx >= plotLeft + 20 && rx <= plotRight - 20) {{
+      const rLbl = formatUtcTs(CANDLES[cursor - 1].ts, tzName).slice(5);
+      const rw = Math.max(84, ctx.measureText(rLbl).width + 12);
+      ctx.fillStyle = "#38BDF8";
+      ctx.fillRect(rx - rw * 0.5, plotH + 2, rw, bottomAxisH - 4);
+      ctx.fillStyle = "#1E2028";
+      ctx.font = "bold 10px monospace";
+      ctx.fillText(rLbl, rx, plotH + 17);
+    }}
+  }}
+
+  // Crosshair & X/Y axis coordinate highlights
+  if (hoverX !== null && hoverY !== null && hoverX >= plotLeft && hoverX <= plotRight && hoverY <= plotH) {{
     ctx.strokeStyle = "rgba(255,255,255,0.28)";
     ctx.lineWidth = 1;
     ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(hoverX, 0); ctx.lineTo(hoverX, plotH); ctx.stroke();
-    ctx.beginPath(); ctx.moveTo(0, hoverY); ctx.lineTo(plotW, hoverY); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(plotLeft, hoverY); ctx.lineTo(plotRight, hoverY); ctx.stroke();
     ctx.setLineDash([]);
 
     const hp = yToPrice(hoverY);
-    ctx.fillStyle = "#454753";
-    ctx.fillRect(plotW + 1, hoverY - 9, rightAxisW - 3, 18);
-    ctx.fillStyle = "#FFFFFF";
-    ctx.fillText(hp.toFixed(DEC), plotW + 6, hoverY + 4);
+    drawPriceTag(hp, "#454753", "#FFFFFF");
 
-    const hIdx = Math.floor(viewRight - (plotW - hoverX) / barWidth);
+    const hIdx = Math.floor(viewRight - (plotRight - hoverX) / barWidth);
     if (hIdx >= 0 && hIdx < cursor) {{
       const hc = CANDLES[hIdx];
+      const hx = idxToX(hIdx);
+      const tLbl = formatUtcTs(hc.ts, tzName).slice(5);
+      const tw = Math.max(84, ctx.measureText(tLbl).width + 12);
+      ctx.fillStyle = "#454753";
+      ctx.fillRect(hx - tw * 0.5, plotH + 2, tw, bottomAxisH - 4);
+      ctx.fillStyle = "#FFFFFF";
+      ctx.font = "bold 10px monospace";
+      ctx.textAlign = "center";
+      ctx.fillText(tLbl, hx, plotH + 17);
+
       const clr = hc.c >= hc.o ? "#16A34A" : "#EF4444";
       let smaTxt = "";
       if (OPTS.sma) {{
@@ -874,7 +2152,8 @@ function draw() {{
         const s80 = hc.sma80 !== null ? hc.sma80.toFixed(DEC) : "--";
         smaTxt = ` · <span style="color:#38BDF8;">SMA20:${{s20}}</span> <span style="color:#F59E0B;">SMA80:${{s80}}</span>`;
       }}
-      ohlcHud.innerHTML = `${{hc.t}} · O:${{hc.o.toFixed(DEC)}} H:${{hc.h.toFixed(DEC)}} L:${{hc.l.toFixed(DEC)}} <span style="color:${{clr}};font-weight:700;">C:${{hc.c.toFixed(DEC)}}</span>${{smaTxt}}`;
+      const tzTag = tzName === "Asia/Kolkata" ? "IST" : "UTC";
+      ohlcHud.innerHTML = `${{formatUtcTs(hc.ts, tzName)}} ${{tzTag}} · O:${{hc.o.toFixed(DEC)}} H:${{hc.h.toFixed(DEC)}} L:${{hc.l.toFixed(DEC)}} <span style="color:${{clr}};font-weight:700;">C:${{hc.c.toFixed(DEC)}}</span>${{smaTxt}}`;
     }}
   }}
 }}

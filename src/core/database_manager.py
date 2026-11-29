@@ -142,6 +142,16 @@ CREATE TABLE IF NOT EXISTS app_logs (
     message TEXT NOT NULL,
     details_json TEXT
 );
+
+CREATE TABLE IF NOT EXISTS position_drawings (
+    drawing_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    entry_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL,
+    drawing_json TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
 """
 
 
@@ -518,6 +528,50 @@ class DatabaseManager:
         with self.connect() as conn:
             rows = conn.execute("SELECT * FROM prop_firm_profiles ORDER BY updated_at_utc DESC").fetchall()
         return [dict(r) for r in rows]
+
+    def save_position_drawing(self, drawing: dict[str, Any]) -> None:
+        now = utc_now_iso()
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO position_drawings (
+                    drawing_id, symbol, direction, entry_ts, end_ts, drawing_json, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(drawing_id) DO UPDATE SET
+                    symbol = excluded.symbol,
+                    direction = excluded.direction,
+                    entry_ts = excluded.entry_ts,
+                    end_ts = excluded.end_ts,
+                    drawing_json = excluded.drawing_json,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (
+                    str(drawing["drawing_id"]),
+                    str(drawing["symbol"]).upper(),
+                    str(drawing["direction"]).lower(),
+                    int(drawing["entry_ts"]),
+                    int(drawing["end_ts"]),
+                    json.dumps(drawing),
+                    now,
+                ),
+            )
+
+    def list_position_drawings(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            if symbol:
+                rows = conn.execute(
+                    "SELECT drawing_json FROM position_drawings WHERE symbol = ? ORDER BY updated_at_utc DESC",
+                    (symbol.strip().upper(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT drawing_json FROM position_drawings ORDER BY updated_at_utc DESC"
+                ).fetchall()
+        return [json.loads(r["drawing_json"]) for r in rows]
+
+    def delete_position_drawing(self, drawing_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM position_drawings WHERE drawing_id = ?", (drawing_id,))
 
     def get_table_counts(self) -> dict[str, int]:
         tables = (
