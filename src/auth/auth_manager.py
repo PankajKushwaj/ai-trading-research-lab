@@ -25,7 +25,10 @@ import secrets
 import time
 from typing import Any
 
-import streamlit as st
+try:
+    import streamlit as st
+except ImportError:  # pragma: no cover - Vercel FastAPI serverless runtime
+    st = None  # type: ignore[assignment]
 
 log = logging.getLogger(__name__)
 

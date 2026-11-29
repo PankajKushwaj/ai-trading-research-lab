@@ -5,7 +5,10 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-import streamlit as st
+try:
+    import streamlit as st
+except ImportError:  # pragma: no cover - Vercel FastAPI serverless runtime
+    st = None  # type: ignore[assignment]
 
 from config.settings import THEME
 from src.strategy.indicators import enrich_market_data

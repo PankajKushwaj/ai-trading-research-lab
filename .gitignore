@@ -3,9 +3,6 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
-node_modules/
-.next/
-.vercel/
 
 # Secrets — NEVER commit these
 .env
@@ -17,4 +14,3 @@ data_store/
 logs/
 backups/
 reports/
-
