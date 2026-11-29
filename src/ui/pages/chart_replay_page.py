@@ -194,7 +194,7 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
     start_date = fc3.date_input("Start Date (UTC)", value=default_start, min_value=min_dt, max_value=max_dt, key="free_replay_start")
     end_date = fc4.date_input("End Date (UTC)", value=max_dt, min_value=min_dt, max_value=max_dt, key="free_replay_end")
 
-    max_bars = 2000
+    max_bars = 5000
     df_slice, warmup_bars, raw_count = _load_window_with_warmup(
         data_mgr=data_mgr,
         sym=sym,
