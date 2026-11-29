@@ -76,6 +76,13 @@ def main() -> None:
 
     db = DatabaseManager()
     data_mgr = DataManager(db=db)
+    if not st.session_state.get("_cloud_bootstrapped"):
+        if not data_mgr.list_datasets():
+            from src.data.cloud_bootstrap import bootstrap_datasets_if_empty
+
+            with st.spinner("Loading starter market datasets (XAUUSD & EURUSD H1/D1)..."):
+                bootstrap_datasets_if_empty(data_mgr)
+        st.session_state["_cloud_bootstrapped"] = True
     registry = _get_registry()
 
     with st.sidebar:
