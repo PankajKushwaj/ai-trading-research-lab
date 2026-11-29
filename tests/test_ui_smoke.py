@@ -35,7 +35,8 @@ def test_app_renders_overview_and_data_manager():
     with patch.dict(os.environ, env_patch, clear=False):
         at = AppTest.from_file(APP_PATH, default_timeout=20)
         # Inject authenticated session so the test bypasses the login gate
-        at.session_state.update(_authenticated_session())
+        for k, v in _authenticated_session().items():
+            at.session_state[k] = v
         at.run()
     assert len(at.exception) == 0
     assert at.title[0].value == "AI Trading Research Lab — Overview"
