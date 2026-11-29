@@ -1,0 +1,17 @@
+# Virtual environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets — NEVER commit these
+.env
+*.env.local
+*.env.production
+
+# Large data stores, logs, and backups
+data_store/
+logs/
+backups/
+reports/
+
