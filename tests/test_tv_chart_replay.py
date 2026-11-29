@@ -13,7 +13,11 @@ import pandas as pd
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from src.ui.components.tv_chart_replay import prepare_tv_replay_payload, render_tv_chart_replay
+from src.ui.components.tv_chart_replay import (
+    prepare_tv_replay_payload,
+    render_tv_chart_replay,
+    resolve_replay_index_for_timestamp,
+)
 
 
 def _authenticated_session() -> dict:
@@ -125,9 +129,69 @@ def test_render_tv_chart_replay_invokes_html_component():
     assert "btnCut" in rendered_html
     assert "btnPlay" in rendered_html
     assert "tvCanvas" in rendered_html
+    assert "findIndexAtOrBeforeTs" in rendered_html
+    assert "shouldResumePlay" in rendered_html
+    assert "#38BDF8" in rendered_html
     assert "SMA20" in rendered_html
     assert "SMA80" in rendered_html
     assert "XAUUSD" in rendered_html
+
+
+def test_cross_timeframe_timestamp_anchor_and_weekend_gaps():
+    # Build realistic Friday -> Monday (weekend gap) H1, H4, and D1 candles
+    h1_ts = pd.concat(
+        [
+            pd.Series(pd.date_range("2024-03-15 00:00:00", periods=22, freq="1h", tz="UTC")),  # Friday
+            pd.Series(pd.date_range("2024-03-18 00:00:00", periods=24, freq="1h", tz="UTC")),  # Monday
+        ],
+        ignore_index=True,
+    )
+    h4_ts = pd.concat(
+        [
+            pd.Series(pd.date_range("2024-03-15 00:00:00", periods=6, freq="4h", tz="UTC")),
+            pd.Series(pd.date_range("2024-03-18 00:00:00", periods=6, freq="4h", tz="UTC")),
+        ],
+        ignore_index=True,
+    )
+    d1_ts = pd.to_datetime(["2024-03-14 00:00:00", "2024-03-15 00:00:00", "2024-03-18 00:00:00"], utc=True)
+
+    def _mk_df(ts_seq):
+        n = len(ts_seq)
+        return pd.DataFrame(
+            {
+                "timestamp": ts_seq,
+                "open": np.full(n, 2150.0),
+                "high": np.full(n, 2155.0),
+                "low": np.full(n, 2145.0),
+                "close": np.full(n, 2152.0),
+                "volume": np.full(n, 100.0),
+            }
+        )
+
+    p_h1 = prepare_tv_replay_payload(_mk_df(h1_ts), price_decimals=2)
+    p_h4 = prepare_tv_replay_payload(_mk_df(h4_ts), price_decimals=2)
+    p_d1 = prepare_tv_replay_payload(_mk_df(d1_ts), price_decimals=2)
+
+    ts_h1 = [c["ts"] for c in p_h1["candles"]]
+    ts_h4 = [c["ts"] for c in p_h4["candles"]]
+    ts_d1 = [c["ts"] for c in p_d1["candles"]]
+
+    # 1H -> 1D -> 1H anchored at Friday 14:00 UTC
+    anchor_fri_14 = int(pd.Timestamp("2024-03-15 14:00:00", tz="UTC").timestamp())
+    idx_d1 = resolve_replay_index_for_timestamp(ts_d1, anchor_fri_14)
+    assert p_d1["candles"][idx_d1]["t"] == "2024-03-15 00:00"
+    idx_h1_back = resolve_replay_index_for_timestamp(ts_h1, anchor_fri_14)
+    assert p_h1["candles"][idx_h1_back]["t"] == "2024-03-15 14:00"
+
+    # 1D -> 4H -> 1H anchored at Friday 14:00 UTC maps to 12:00 H4 (<= 14:00) and back to 14:00 H1
+    idx_h4 = resolve_replay_index_for_timestamp(ts_h4, anchor_fri_14)
+    assert p_h4["candles"][idx_h4]["t"] == "2024-03-15 12:00"
+    assert p_h4["candles"][idx_h4]["ts"] <= anchor_fri_14
+
+    # Weekend gap: Saturday 12:00 UTC must map to Friday's last candle, NEVER Monday's future candle
+    weekend_ts = int(pd.Timestamp("2024-03-16 12:00:00", tz="UTC").timestamp())
+    assert p_h1["candles"][resolve_replay_index_for_timestamp(ts_h1, weekend_ts)]["t"] == "2024-03-15 21:00"
+    assert p_d1["candles"][resolve_replay_index_for_timestamp(ts_d1, weekend_ts)]["t"] == "2024-03-15 00:00"
 
 
 def test_chart_replay_page_both_modes_in_streamlit():

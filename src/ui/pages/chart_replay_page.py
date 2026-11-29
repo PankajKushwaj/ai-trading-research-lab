@@ -114,8 +114,8 @@ def _render_saved_trade_replay(db: DatabaseManager, data_mgr: DataManager) -> No
     ent_ts = pd.Timestamp(trade["entry_time_utc"])
     ex_ts = pd.Timestamp(trade["exit_time_utc"])
     tf_mins = TIMEFRAME_MINUTES[view_tf]
-    pad_before = pd.Timedelta(minutes=tf_mins * 60)
-    pad_after = pd.Timedelta(minutes=tf_mins * 30)
+    pad_before = max(pd.Timedelta(minutes=tf_mins * 60), pd.Timedelta(days=5))
+    pad_after = max(pd.Timedelta(minutes=tf_mins * 30), pd.Timedelta(days=3))
 
     df_slice, warmup_bars, _ = _load_window_with_warmup(
         data_mgr=data_mgr,
@@ -148,6 +148,7 @@ def _render_saved_trade_replay(db: DatabaseManager, data_mgr: DataManager) -> No
         show_sma=show_sma,
         warmup_bars=warmup_bars,
         start_pre_entry=start_pre_entry,
+        replay_context_key=f"bt_{chosen_bt}_{idx}",
         height=640,
     )
 
@@ -188,11 +189,16 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
     ds_meta = next(d for d in datasets if d["symbol"] == sym and d["timeframe"] == tf)
     min_dt = pd.Timestamp(ds_meta["start_utc"]).date()
     max_dt = pd.Timestamp(ds_meta["end_utc"]).date()
-    tf_mins = TIMEFRAME_MINUTES[tf]
-    default_start = max(min_dt, (pd.Timestamp(max_dt) - pd.Timedelta(minutes=tf_mins * 220)).date())
+    if st.session_state.get("free_replay_sym_prev") != sym:
+        st.session_state["free_replay_sym_prev"] = sym
+        st.session_state["free_replay_start"] = max(min_dt, (pd.Timestamp(max_dt) - pd.Timedelta(days=90)).date())
+        st.session_state["free_replay_end"] = max_dt
+
+    default_start = max(min_dt, min(max_dt, st.session_state.get("free_replay_start", max(min_dt, (pd.Timestamp(max_dt) - pd.Timedelta(days=90)).date()))))
+    default_end = max(min_dt, min(max_dt, st.session_state.get("free_replay_end", max_dt)))
 
     start_date = fc3.date_input("Start Date (UTC)", value=default_start, min_value=min_dt, max_value=max_dt, key="free_replay_start")
-    end_date = fc4.date_input("End Date (UTC)", value=max_dt, min_value=min_dt, max_value=max_dt, key="free_replay_end")
+    end_date = fc4.date_input("End Date (UTC)", value=default_end, min_value=min_dt, max_value=max_dt, key="free_replay_end")
 
     max_bars = 5000
     df_slice, warmup_bars, raw_count = _load_window_with_warmup(
@@ -228,6 +234,7 @@ def _render_free_market_replay(data_mgr: DataManager) -> None:
         show_sma=show_sma,
         warmup_bars=warmup_bars,
         start_pre_entry=False,
+        replay_context_key=f"free_{sym}",
         height=640,
     )
 

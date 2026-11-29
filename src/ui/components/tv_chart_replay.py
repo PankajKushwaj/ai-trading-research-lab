@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -50,6 +51,7 @@ def _prepare_enriched_and_payload(
         candles.append(
             {
                 "t": ts.strftime("%Y-%m-%d %H:%M"),
+                "ts": int(ts.timestamp()),
                 "o": float(row["open"]),
                 "h": float(row["high"]),
                 "l": float(row["low"]),
@@ -112,6 +114,14 @@ def _prepare_enriched_and_payload(
     return enriched, payload
 
 
+def resolve_replay_index_for_timestamp(candle_timestamps: Sequence[int], replay_ts: int) -> int:
+    """Map a global Unix timestamp to the latest candle opening at or before replay_ts."""
+    if not candle_timestamps:
+        raise ValueError("Cannot resolve replay index for empty candle timestamps.")
+    pos = bisect_right(candle_timestamps, int(replay_ts)) - 1
+    return max(0, min(len(candle_timestamps) - 1, pos))
+
+
 def prepare_tv_replay_payload(
     df_candles: pd.DataFrame,
     trade: dict[str, Any] | None = None,
@@ -140,6 +150,7 @@ def render_tv_chart_replay(
     show_sma: bool = True,
     warmup_bars: int = 0,
     start_pre_entry: bool = True,
+    replay_context_key: str | None = None,
     height: int = 630,
 ) -> pd.DataFrame:
     """Render an interactive TradingView-style Chart Replay widget inside Streamlit."""
@@ -151,6 +162,7 @@ def render_tv_chart_replay(
     )
     payload["symbol"] = symbol
     payload["timeframe"] = timeframe.upper()
+    payload["context_key"] = replay_context_key or f"{symbol.upper()}_{'trade' if trade else 'free'}"
     payload["opts"] = {
         "smc": bool(show_smc),
         "sessions": bool(show_sessions),
@@ -308,6 +320,55 @@ const cutHint = document.getElementById("cutHint");
 rangeEl.min = 1;
 rangeEl.max = N;
 
+const STATE_STORE_KEY = "trl_tv_replay_" + (PAYLOAD.context_key || PAYLOAD.symbol);
+
+function readGlobalState() {{
+  try {{
+    if (window.parent && window.parent !== window && window.parent.__trlReplayState && window.parent.__trlReplayState[STATE_STORE_KEY]) {{
+      return window.parent.__trlReplayState[STATE_STORE_KEY];
+    }}
+  }} catch (e) {{}}
+  try {{
+    const raw = window.localStorage.getItem(STATE_STORE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  }} catch (e) {{
+    return null;
+  }}
+}}
+
+function writeGlobalState(st) {{
+  try {{
+    if (window.parent && window.parent !== window) {{
+      window.parent.__trlReplayState = window.parent.__trlReplayState || {{}};
+      window.parent.__trlReplayState[STATE_STORE_KEY] = st;
+    }}
+  }} catch (e) {{}}
+  try {{
+    window.localStorage.setItem(STATE_STORE_KEY, JSON.stringify(st));
+  }} catch (e) {{}}
+}}
+
+function findIndexAtOrBeforeTs(ts) {{
+  let lo = 0;
+  let hi = N - 1;
+  let ans = 0;
+  while (lo <= hi) {{
+    const mid = (lo + hi) >> 1;
+    if (CANDLES[mid].ts <= ts) {{
+      ans = mid;
+      lo = mid + 1;
+    }} else {{
+      hi = mid - 1;
+    }}
+  }}
+  return ans;
+}}
+
+function formatUtcTs(ts) {{
+  const d = new Date(ts * 1000);
+  return d.toISOString().slice(0, 16).replace("T", " ");
+}}
+
 function defaultPreEntryCursor() {{
   if (TRADE && OPTS.start_pre_entry) {{
     return Math.max(5, Math.min(N, TRADE.entry_idx - 4));
@@ -315,8 +376,21 @@ function defaultPreEntryCursor() {{
   return N;
 }}
 
+const savedState = readGlobalState();
 let cursor = defaultPreEntryCursor();
+let replayTs = CANDLES[cursor - 1].ts;
 let playing = false;
+let shouldResumePlay = false;
+if (savedState && typeof savedState.ts === "number") {{
+  replayTs = savedState.ts;
+  cursor = findIndexAtOrBeforeTs(replayTs) + 1;
+  if (savedState.speedMs) {{
+    speedSel.value = String(savedState.speedMs);
+  }}
+  shouldResumePlay = Boolean(savedState.playing);
+}} else {{
+  writeGlobalState({{ ts: replayTs, playing: false, speedMs: speedSel.value }});
+}}
 let playTimer = null;
 let cutMode = false;
 
@@ -338,12 +412,16 @@ function fitView() {{
   draw();
 }}
 
-function setCursor(newCur, autoPan = true) {{
+function setCursor(newCur, autoPan = true, updateAnchorTs = true) {{
   cursor = Math.max(1, Math.min(N, newCur));
   rangeEl.value = cursor;
   const c = CANDLES[cursor - 1];
+  if (updateAnchorTs) {{
+    replayTs = c.ts;
+    writeGlobalState({{ ts: replayTs, playing, speedMs: speedSel.value }});
+  }}
   counterEl.textContent = "Bar " + cursor + " / " + N;
-  timeEl.textContent = c.t + " UTC" + (c.sess ? " (" + c.sess + ")" : "");
+  timeEl.textContent = c.t + " UTC" + (c.sess ? " (" + c.sess + ")" : "") + " · Anchor: " + formatUtcTs(replayTs) + " UTC";
   if (autoPan) {{
     const rect = wrap.getBoundingClientRect();
     const plotW = Math.max(200, rect.width - 78);
@@ -388,12 +466,14 @@ function stopPlay() {{
   if (playTimer) clearInterval(playTimer);
   playTimer = null;
   btnPlay.textContent = "▶ Play";
+  writeGlobalState({{ ts: replayTs, playing: false, speedMs: speedSel.value }});
 }}
 
 function startPlay() {{
-  if (cursor >= N) setCursor(defaultPreEntryCursor() < N ? defaultPreEntryCursor() : 1);
+  if (cursor >= N) setCursor(defaultPreEntryCursor() < N ? defaultPreEntryCursor() : 1, true, true);
   playing = true;
   btnPlay.textContent = "⏸ Pause";
+  writeGlobalState({{ ts: replayTs, playing: true, speedMs: speedSel.value }});
   if (playTimer) clearInterval(playTimer);
   const ms = parseInt(speedSel.value, 10) || 750;
   playTimer = setInterval(() => {{
@@ -401,12 +481,15 @@ function startPlay() {{
       stopPlay();
       return;
     }}
-    setCursor(cursor + 1, true);
+    setCursor(cursor + 1, true, true);
   }}, ms);
 }}
 
 btnPlay.onclick = () => (playing ? stopPlay() : startPlay());
-speedSel.onchange = () => {{ if (playing) startPlay(); }};
+speedSel.onchange = () => {{
+  writeGlobalState({{ ts: replayTs, playing, speedMs: speedSel.value }});
+  if (playing) startPlay();
+}};
 document.getElementById("btnPrev").onclick = () => {{ stopPlay(); setCursor(cursor - 1); }};
 document.getElementById("btnNext").onclick = () => {{ stopPlay(); setCursor(cursor + 1); }};
 document.getElementById("btnEnd").onclick = () => {{ stopPlay(); setCursor(N); }};
@@ -688,13 +771,19 @@ function draw() {{
     ctx.fillText("EXIT", xx + 7, yx + 4);
   }}
 
-  // Replay vertical frontier line when not at end
-  if (cursor < N) {{
+  // Blue vertical replay marker & horizontal dotted instantaneous price line
+  if (cursor <= N) {{
     const xf = idxToX(cursor - 1) + barWidth * 0.5;
-    ctx.strokeStyle = "#D8125B";
-    ctx.lineWidth = 1.5;
-    ctx.setLineDash([4, 4]);
+    ctx.strokeStyle = "#38BDF8";
+    ctx.lineWidth = 1.75;
+    ctx.setLineDash([5, 4]);
     ctx.beginPath(); ctx.moveTo(xf, 0); ctx.lineTo(xf, plotH); ctx.stroke();
+
+    const yLive = priceToY(CANDLES[cursor - 1].c);
+    ctx.strokeStyle = "#D8125B";
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath(); ctx.moveTo(0, yLive); ctx.lineTo(plotW, yLive); ctx.stroke();
     ctx.setLineDash([]);
   }}
 
@@ -791,8 +880,11 @@ function draw() {{
 }}
 
 window.addEventListener("resize", draw);
-setCursor(cursor, false);
+setCursor(cursor, false, false);
 fitView();
+if (shouldResumePlay && cursor < N) {{
+  startPlay();
+}}
 </script>
 </body>
 </html>
