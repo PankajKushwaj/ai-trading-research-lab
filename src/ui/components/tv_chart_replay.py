@@ -1865,19 +1865,13 @@ function draw() {{
     const isSel = d.drawing_id === selectedPosId;
     const m = computeJsPosMetrics(d);
 
-    // Green Take Profit zone
-    ctx.fillStyle = isSel ? "rgba(22, 163, 74, 0.24)" : "rgba(22, 163, 74, 0.16)";
+    // Green Take Profit zone (border-free, subtle opacity)
+    ctx.fillStyle = isSel ? "rgba(22, 163, 74, 0.16)" : "rgba(22, 163, 74, 0.10)";
     ctx.fillRect(x0, Math.min(yEnt, yTp), wBox, Math.abs(yTp - yEnt));
-    ctx.strokeStyle = "#16A34A";
-    ctx.lineWidth = isSel ? 1.8 : 1.2;
-    ctx.strokeRect(x0, Math.min(yEnt, yTp), wBox, Math.abs(yTp - yEnt));
 
-    // Red Stop Loss zone
-    ctx.fillStyle = isSel ? "rgba(239, 68, 68, 0.24)" : "rgba(239, 68, 68, 0.16)";
+    // Red Stop Loss zone (border-free, subtle opacity)
+    ctx.fillStyle = isSel ? "rgba(239, 68, 68, 0.16)" : "rgba(239, 68, 68, 0.10)";
     ctx.fillRect(x0, Math.min(yEnt, ySl), wBox, Math.abs(ySl - yEnt));
-    ctx.strokeStyle = "#EF4444";
-    ctx.lineWidth = isSel ? 1.8 : 1.2;
-    ctx.strokeRect(x0, Math.min(yEnt, ySl), wBox, Math.abs(ySl - yEnt));
 
     // Entry line
     ctx.strokeStyle = "#FFFFFF";

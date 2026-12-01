@@ -12,6 +12,7 @@ from src.data.timeframe_manager import synchronize_higher_timeframe
 from src.strategy.indicators import enrich_market_data
 from src.strategy.python_runner import compile_and_run_python_strategy
 from src.strategy.schema import ConditionGroup, ConditionRule, StrategySpec
+from src.strategy.xauusd_sma_strategy import build_xauusd_sma_20_80_spec
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,9 @@ class StrategySignal:
     take_profit: float | None
     order_price: float | None  # None for market orders (filled at next open)
     reason: str
+    order_type: str | None = None  # Optional per-signal override ('market' | 'limit' | 'stop')
+    order_expiry_bars: int | None = None  # Number of subsequent complete candles valid
+    lots: float | None = None
 
 
 def _resolve_operand(df: pd.DataFrame, operand: str | float | bool | None, timeframe: str | None) -> pd.Series | float | bool:
@@ -227,8 +231,13 @@ def generate_strategy_signals(
                     take_profit=inst_spec.round_price(float(rs["take_profit"]))
                     if rs.get("take_profit") is not None
                     else None,
-                    order_price=None,
+                    order_price=inst_spec.round_price(float(rs["order_price"]))
+                    if rs.get("order_price") is not None
+                    else None,
                     reason=str(rs.get("reason", strat.name)),
+                    order_type=str(rs["order_type"]).lower() if rs.get("order_type") else None,
+                    order_expiry_bars=int(rs["expiry_bars"]) if rs.get("expiry_bars") is not None else None,
+                    lots=float(rs["lots"]) if rs.get("lots") is not None else None,
                 )
             )
         long_exit = long_exit | py_long_ex
@@ -425,5 +434,9 @@ def get_builtin_presets(symbol: str = "XAUUSD", timeframe: str = "m15") -> dict[
             tp_mode="rr_multiple",
             tp_value=2.0,
             risk=RiskConfig(risk_mode="percent", risk_value=1.0, max_open_positions=1, max_trades_per_day=5),
+        ),
+        "XAUUSD SMA 20/80 Stop Breakout": build_xauusd_sma_20_80_spec(
+            symbol=symbol,
+            timeframe=timeframe,
         ),
     }

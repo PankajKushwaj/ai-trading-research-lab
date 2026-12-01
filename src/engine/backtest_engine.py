@@ -200,6 +200,7 @@ class BacktestEngine:
         balance = float(initial_balance)
         trade_seq = 0
         n_bars = len(enriched)
+        cancel_pending_mask = enriched.attrs.get("_py_cancel_pending")
 
         for i in range(n_bars):
             bar = enriched.iloc[i]
@@ -217,6 +218,8 @@ class BacktestEngine:
             risk_mgr.on_new_bar(ts, balance + open_mtm)
 
             # 1. Try filling pending orders activated on this bar
+            if cancel_pending_mask is not None and i > 0 and bool(cancel_pending_mask.iloc[i - 1]):
+                pending_orders = []
             still_pending: list[PendingOrder] = []
             for order in pending_orders:
                 if i > order.expires_bar:
@@ -367,13 +370,21 @@ class BacktestEngine:
             # 4. Queue signals emitted at bar `i` close for bar `i + 1 + delay`
             if i in sig_by_bar and i + 1 + exec_cfg.execution_delay_bars < n_bars:
                 for sig in sig_by_bar[i]:
+                    if strategy.risk.max_open_positions == 1 and (open_positions or pending_orders):
+                        continue
                     act_bar = i + 1 + exec_cfg.execution_delay_bars
-                    exp_bar = act_bar if strategy.order_type == "market" else act_bar + strategy.order_expiry_bars
+                    eff_order_type = (sig.order_type or strategy.order_type).lower()
+                    if eff_order_type == "market":
+                        exp_bar = act_bar
+                    elif sig.order_expiry_bars is not None:
+                        exp_bar = act_bar + max(0, sig.order_expiry_bars - 1)
+                    else:
+                        exp_bar = act_bar + strategy.order_expiry_bars
                     pending_orders.append(
                         PendingOrder(
                             order_id=f"ORD-{i}-{sig.direction}",
                             direction=sig.direction,
-                            order_type=strategy.order_type,
+                            order_type=eff_order_type,
                             limit_or_stop_price=sig.order_price,
                             stop_loss=sig.stop_loss,
                             take_profit=sig.take_profit,

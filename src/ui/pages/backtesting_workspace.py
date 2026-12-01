@@ -12,8 +12,56 @@ from src.core.risk_manager import RiskConfig
 from src.data.data_manager import DataManager
 from src.engine.backtest_engine import BacktestEngine, BacktestResult
 from src.engine.execution_engine import ExecutionConfig
-from src.strategy.schema import StrategySpec, TradeManagementSpec
+from src.strategy.schema import ConditionGroup, ConditionRule, StrategySpec, TradeManagementSpec
 from src.strategy.strategy_engine import get_builtin_presets
+
+
+def _get_demo_strategies(symbol: str, timeframe: str) -> dict[str, StrategySpec]:
+    """Return built-in demo strategies for the Backtesting Workspace."""
+    presets = get_builtin_presets(symbol=symbol, timeframe=timeframe)
+    demos: dict[str, StrategySpec] = {}
+
+    if "PDH/PDL Sweep + Structure Confirmation" in presets:
+        demos["PDH/PDL Sweep + Structure Confirmation (Demo)"] = presets["PDH/PDL Sweep + Structure Confirmation"]
+    if "RSI(14) Mean Reversion + EMA(200) Filter" in presets:
+        demos["RSI(14) Mean Reversion (Demo)"] = presets["RSI(14) Mean Reversion + EMA(200) Filter"]
+
+    demos["Bollinger Bands Breakout (Demo)"] = StrategySpec(
+        strategy_id="demo_bb_breakout",
+        name="Bollinger Bands Breakout (Demo)",
+        version=1,
+        creation_method="preset",
+        description="Demo breakout strategy: enters long when close crosses above upper Bollinger Band and short below lower band.",
+        symbol=symbol,
+        timeframe=timeframe,
+        strategy_type="declarative",
+        long_entry=ConditionGroup(logic="AND", rules=(ConditionRule("close", "cross_above", "bb_upper"),)),
+        short_entry=ConditionGroup(logic="AND", rules=(ConditionRule("close", "cross_below", "bb_lower"),)),
+        sl_mode="atr_multiple",
+        sl_value=1.5,
+        tp_mode="rr_multiple",
+        tp_value=2.0,
+        risk=RiskConfig(risk_mode="percent", risk_value=1.0, max_open_positions=1, max_trades_per_day=5),
+    )
+
+    demos["MACD Momentum Crossover (Demo)"] = StrategySpec(
+        strategy_id="demo_macd_cross",
+        name="MACD Momentum Crossover (Demo)",
+        version=1,
+        creation_method="preset",
+        description="Demo momentum strategy: enters long on MACD crossing above signal line and short on bearish cross.",
+        symbol=symbol,
+        timeframe=timeframe,
+        strategy_type="declarative",
+        long_entry=ConditionGroup(logic="AND", rules=(ConditionRule("macd", "cross_above", "macd_signal"),)),
+        short_entry=ConditionGroup(logic="AND", rules=(ConditionRule("macd", "cross_below", "macd_signal"),)),
+        sl_mode="atr_multiple",
+        sl_value=1.5,
+        tp_mode="rr_multiple",
+        tp_value=2.5,
+        risk=RiskConfig(risk_mode="percent", risk_value=1.0, max_open_positions=1, max_trades_per_day=5),
+    )
+    return demos
 
 
 def _render_equity_charts(result: BacktestResult) -> None:
@@ -103,15 +151,7 @@ def render_backtesting_workspace(
     start_date = c3.text_input("Start Date (UTC)", value=start_default)
     end_date = c4.text_input("End Date (UTC)", value=ds_meta["end_utc"][:10])
 
-    presets = get_builtin_presets(symbol=symbol, timeframe=timeframe)
-    saved_map: dict[str, StrategySpec] = {}
-    for row in db.list_strategies():
-        spec_dict = db.load_strategy_spec_dict(row["strategy_id"])
-        if spec_dict:
-            loaded_spec = StrategySpec.from_dict(spec_dict)
-            saved_map[f"[Saved v{loaded_spec.version} | {loaded_spec.creation_method}] {loaded_spec.name}"] = loaded_spec
-
-    all_strategies = {**presets, **saved_map}
+    all_strategies = _get_demo_strategies(symbol=symbol, timeframe=timeframe)
     preset_name = st.selectbox("Strategy", list(all_strategies.keys()))
     base_strat = all_strategies[preset_name]
     st.caption(base_strat.description)

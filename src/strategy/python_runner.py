@@ -66,6 +66,7 @@ class CausalBarContext:
         self._row = df.iloc[index]
         self.pending_signal: dict[str, Any] | None = None
         self.exit_requested: str | None = None
+        self.cancel_pending_requested: bool = False
 
     @property
     def bar(self) -> dict[str, Any]:
@@ -90,12 +91,20 @@ class CausalBarContext:
         stop_loss: float,
         take_profit: float | None = None,
         reason: str = "Python strategy buy",
+        order_type: str | None = None,
+        order_price: float | None = None,
+        expiry_bars: int | None = None,
+        lots: float | None = None,
     ) -> None:
         self.pending_signal = {
             "direction": "long",
             "stop_loss": float(stop_loss),
             "take_profit": float(take_profit) if take_profit is not None else None,
             "reason": str(reason),
+            "order_type": str(order_type).lower() if order_type is not None else None,
+            "order_price": float(order_price) if order_price is not None else None,
+            "expiry_bars": int(expiry_bars) if expiry_bars is not None else None,
+            "lots": float(lots) if lots is not None else None,
         }
 
     def sell(
@@ -103,16 +112,27 @@ class CausalBarContext:
         stop_loss: float,
         take_profit: float | None = None,
         reason: str = "Python strategy sell",
+        order_type: str | None = None,
+        order_price: float | None = None,
+        expiry_bars: int | None = None,
+        lots: float | None = None,
     ) -> None:
         self.pending_signal = {
             "direction": "short",
             "stop_loss": float(stop_loss),
             "take_profit": float(take_profit) if take_profit is not None else None,
             "reason": str(reason),
+            "order_type": str(order_type).lower() if order_type is not None else None,
+            "order_price": float(order_price) if order_price is not None else None,
+            "expiry_bars": int(expiry_bars) if expiry_bars is not None else None,
+            "lots": float(lots) if lots is not None else None,
         }
 
     def close_position(self, direction: str = "both") -> None:
         self.exit_requested = direction.lower()
+
+    def cancel_pending(self) -> None:
+        self.cancel_pending_requested = True
 
 
 def validate_python_strategy_ast(code: str) -> PythonValidationResult:
@@ -235,6 +255,7 @@ def compile_and_run_python_strategy(
     signals: list[dict[str, Any]] = []
     long_exit = pd.Series(False, index=work_df.index)
     short_exit = pd.Series(False, index=work_df.index)
+    cancel_pending = pd.Series(False, index=work_df.index)
 
     for i in range(len(work_df)):
         ctx = CausalBarContext(work_df, i, inst_spec)
@@ -245,7 +266,10 @@ def compile_and_run_python_strategy(
             long_exit.iloc[i] = True
         if ctx.exit_requested in ("short", "both"):
             short_exit.iloc[i] = True
+        if ctx.cancel_pending_requested:
+            cancel_pending.iloc[i] = True
 
+    work_df.attrs["_py_cancel_pending"] = cancel_pending
     return work_df, signals, long_exit, short_exit
 
 
