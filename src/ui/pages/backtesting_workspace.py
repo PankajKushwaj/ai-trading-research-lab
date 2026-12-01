@@ -13,18 +13,11 @@ from src.data.data_manager import DataManager
 from src.engine.backtest_engine import BacktestEngine, BacktestResult
 from src.engine.execution_engine import ExecutionConfig
 from src.strategy.schema import ConditionGroup, ConditionRule, StrategySpec, TradeManagementSpec
-from src.strategy.strategy_engine import get_builtin_presets
 
 
 def _get_demo_strategies(symbol: str, timeframe: str) -> dict[str, StrategySpec]:
-    """Return built-in demo strategies for the Backtesting Workspace."""
-    presets = get_builtin_presets(symbol=symbol, timeframe=timeframe)
+    """Return fresh demo strategies for the Backtesting Workspace (no old presets or custom strategies)."""
     demos: dict[str, StrategySpec] = {}
-
-    if "PDH/PDL Sweep + Structure Confirmation" in presets:
-        demos["PDH/PDL Sweep + Structure Confirmation (Demo)"] = presets["PDH/PDL Sweep + Structure Confirmation"]
-    if "RSI(14) Mean Reversion + EMA(200) Filter" in presets:
-        demos["RSI(14) Mean Reversion (Demo)"] = presets["RSI(14) Mean Reversion + EMA(200) Filter"]
 
     demos["Bollinger Bands Breakout (Demo)"] = StrategySpec(
         strategy_id="demo_bb_breakout",
@@ -59,6 +52,36 @@ def _get_demo_strategies(symbol: str, timeframe: str) -> dict[str, StrategySpec]
         sl_value=1.5,
         tp_mode="rr_multiple",
         tp_value=2.5,
+        risk=RiskConfig(risk_mode="percent", risk_value=1.0, max_open_positions=1, max_trades_per_day=5),
+    )
+
+    demos["MACD + RSI Trend Momentum (Demo)"] = StrategySpec(
+        strategy_id="demo_macd_rsi",
+        name="MACD + RSI Trend Momentum (Demo)",
+        version=1,
+        creation_method="preset",
+        description="Demo trend-momentum strategy: buys when MACD > signal and RSI > 55; shorts when MACD < signal and RSI < 45.",
+        symbol=symbol,
+        timeframe=timeframe,
+        strategy_type="declarative",
+        long_entry=ConditionGroup(
+            logic="AND",
+            rules=(
+                ConditionRule("macd", ">", "macd_signal"),
+                ConditionRule("rsi", ">", 55.0),
+            ),
+        ),
+        short_entry=ConditionGroup(
+            logic="AND",
+            rules=(
+                ConditionRule("macd", "<", "macd_signal"),
+                ConditionRule("rsi", "<", 45.0),
+            ),
+        ),
+        sl_mode="atr_multiple",
+        sl_value=1.5,
+        tp_mode="rr_multiple",
+        tp_value=2.0,
         risk=RiskConfig(risk_mode="percent", risk_value=1.0, max_open_positions=1, max_trades_per_day=5),
     )
     return demos
